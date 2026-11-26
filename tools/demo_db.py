@@ -93,6 +93,37 @@ def main(out):
         h.handle(rx(advert(pub, now - 600, typ, lat, lon, name, path), -5.5, -118), at=now - 600 + i)
         if i % 2 == 0:  # also heard over a second, longer route
             h.handle(rx(advert(pub, now - 600, typ, lat, lon, name, path + [rkeys[7][:1]]), -9, -121), at=now - 590 + i)
+    # Chat: channel list as the radio reports it (keys are made up; only names/IDs are kept).
+    h.start_channel_scan(3)
+    for idx, name, k in ((0, "Public", bytes.fromhex("8b3387e9c5cdea6ac9e5edbaa115cd72")),
+                         (1, "DEMO Hikers", b"\x42" * 16), (2, "", bytes(16))):
+        h.handle(bytes([P.RESP_CHANNEL_INFO, idx]) + name.encode().ljust(32, b"\0") + k)
+
+    def chan(idx, text, at):
+        h.handle(bytes([P.RESP_CHANNEL_MSG_V3, 40, 0, 0, idx, 2, 0]) + struct.pack("<I", int(at)) + text.encode(), at=at)
+
+    def dm(i, text, at):
+        h.handle(bytes([P.RESP_CONTACT_MSG_V3, 36, 0, 0]) + key(100 + i)[:6] + bytes([1, 0]) + struct.pack("<I", int(at)) + text.encode(), at=at)
+
+    t0 = now - 2 * 86400
+    for k, (who, text) in enumerate([
+        ("DEMO Keene base", "Morning mesh! Anyone hearing Monadnock today?"),
+        ("DEMO Boston", "Loud and clear from Boston, 3 hops"),
+        ("DEMO Newport", "Newport checking in 👋"),
+        ("DEMO Keene base", "Nice. New antenna is up on the barn"),
+        ("DEMO Pittsfield", "Greylock path is slow tonight, lots of retries"),
+        ("DEMO Boston", "<b>not bold</b> & not a tag: should show as plain text"),
+    ]):
+        chan(0, f"{who}: {text}", t0 + k * 5400 + (86400 if k >= 3 else 0))
+    chan(1, "DEMO hiker: summit at 2pm, signal great up here", now - 7200)
+    chan(1, "DEMO Keene base: copy, enjoy the view", now - 7000)
+    dm(5, "Hey, are you the new node near Bristol?", now - 5000)
+    dm(5, "Welcome to the mesh!", now - 4900)
+    dm(1, "Can you relay to Keene?", now - 900)
+    # Group traffic on a channel this radio has no key for (ID 7a), and on Public (11).
+    for j in range(4):
+        h.handle(rx(bytes([0x01 | (0x05 << 2), 0x00, 0x7A]) + bytes(40), -7, -115), at=now - 3000 + j * 400)
+    h.handle(rx(bytes([0x01 | (0x05 << 2), 0x00, 0x11]) + bytes(40), -3, -110), at=now - 60)
     print(f"wrote {out}: {store.db.execute('select count(*) from nodes').fetchone()[0]} demo nodes")
     store.close()
 

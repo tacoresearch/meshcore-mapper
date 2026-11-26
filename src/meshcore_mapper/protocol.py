@@ -14,11 +14,15 @@ from dataclasses import dataclass
 # Commands
 CMD_APP_START = 0x01
 CMD_SEND_TXT_MSG = 0x02
+CMD_SEND_CHANNEL_TXT_MSG = 0x03
 CMD_GET_CONTACTS = 0x04
+CMD_GET_DEVICE_TIME = 0x05
+CMD_SET_DEVICE_TIME = 0x06
 CMD_SEND_SELF_ADVERT = 0x07
 CMD_SYNC_NEXT_MESSAGE = 0x0A
 CMD_GET_BATTERY = 0x14
 CMD_DEVICE_QUERY = 0x16
+CMD_GET_CHANNEL = 0x1F
 
 # Responses
 RESP_OK = 0x00
@@ -28,11 +32,13 @@ RESP_SELF_INFO = 0x05
 RESP_SENT = 0x06
 RESP_CONTACT_MSG = 0x07
 RESP_CHANNEL_MSG = 0x08
+RESP_CURR_TIME = 0x09  # [0x09][epoch u32]
 RESP_NO_MORE_MESSAGES = 0x0A
 RESP_BATTERY = 0x0C
-RESP_DEVICE_INFO = 0x0D
+RESP_DEVICE_INFO = 0x0D  # [0x0D][firmware][max_contacts/2][max_channels]...
 RESP_CONTACT_MSG_V3 = 0x10
 RESP_CHANNEL_MSG_V3 = 0x11
+RESP_CHANNEL_INFO = 0x12
 
 # Pushes (unsolicited)
 PUSH_ADVERT = 0x80
@@ -88,6 +94,69 @@ def sync_next_message() -> bytes:
 
 def get_battery() -> bytes:
     return encode_frame(bytes([CMD_GET_BATTERY]))
+
+
+def get_channel(idx: int) -> bytes:
+    return encode_frame(bytes([CMD_GET_CHANNEL, idx]))
+
+
+def send_dm(dest_prefix: bytes, text: str, timestamp: int, attempt: int = 0) -> bytes:
+    """[0x02][txt_type 0][attempt][timestamp u32][recipient pubkey prefix 6][text].
+    Reply: RESP_SENT (then PUSH_SEND_CONFIRMED when delivered) or RESP_ERR."""
+    if len(dest_prefix) != 6:
+        raise ValueError("recipient prefix must be 6 bytes")
+    return encode_frame(bytes([CMD_SEND_TXT_MSG, 0, attempt & 0xFF]) + struct.pack("<I", timestamp)
+                        + dest_prefix + text.encode())
+
+
+def send_channel(channel_idx: int, text: str, timestamp: int) -> bytes:
+    """[0x03][txt_type 0][channel idx][timestamp u32][text]. Reply: RESP_OK or RESP_ERR.
+    The radio prefixes the text with its own name ("Name: ") on the air."""
+    return encode_frame(bytes([CMD_SEND_CHANNEL_TXT_MSG, 0, channel_idx]) + struct.pack("<I", timestamp)
+                        + text.encode())
+
+
+def get_device_time() -> bytes:
+    return encode_frame(bytes([CMD_GET_DEVICE_TIME]))
+
+
+def set_device_time(epoch: int) -> bytes:
+    return encode_frame(bytes([CMD_SET_DEVICE_TIME]) + struct.pack("<I", epoch))
+
+
+@dataclass
+class ChannelInfo:
+    idx: int
+    name: str
+    hash: str | None  # first byte of sha256(key), hex: the channel ID seen on the air
+    configured: bool
+
+
+def parse_channel_info(f: bytes) -> ChannelInfo:
+    """RESP_CHANNEL_INFO: [0x12][idx][name 32][key 16]. The key is used only to derive the
+    1-byte channel ID and is not kept."""
+    import hashlib
+
+    name = f[2:34].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    key = f[34:50]
+    configured = bool(name) or any(key)
+    return ChannelInfo(
+        idx=f[1],
+        name=name,
+        hash=hashlib.sha256(key).digest()[:1].hex() if configured else None,
+        configured=configured,
+    )
+
+
+@dataclass
+class DeviceInfo:
+    firmware: int
+    max_contacts: int
+    max_channels: int
+
+
+def parse_device_info(f: bytes) -> DeviceInfo:
+    return DeviceInfo(firmware=f[1], max_contacts=f[2] * 2, max_channels=f[3])
 
 
 @dataclass

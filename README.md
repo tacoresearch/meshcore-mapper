@@ -10,7 +10,9 @@ recorded route from that node to you.
 ## Use
 
 **Map: http://10.10.10.133/** (from the LAN). Nodes, the routes they were heard over, and
-the furthest-reach list.
+the furthest-reach list. The **Chat** tab lists every known channel and direct-message
+conversation. Viewing is open; **Log in** (top right) to send messages and reply. The first
+login uses the default password `meshcore-mapper` and must change it.
 
 Command line, inside the container:
 
@@ -23,6 +25,7 @@ mesh paths NAME              # every route seen to one node
 journalctl -u meshcore-mapper -f
 mesh-backup                  # back up now (also runs daily)
 mesh-restore FILE            # restore a backup
+mesh reset-password          # forgot the web password: back to the default, change at next login
 ```
 
 Currently running in Proxmox container 100 on eliteboard (10.10.10.122). Open it with `pct enter 100`.

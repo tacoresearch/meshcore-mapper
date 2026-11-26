@@ -31,7 +31,15 @@ Open **http://10.10.10.133/** from any machine on the LAN.
   Repeaters whose location is unknown appear as **black boxes** (dark square, white dot) at a
   stand-in position between their neighbors; legs touching a black box are dashed. Close with × or Esc.
 - Side panel: **Furthest** (nodes with a location, by distance), **No location** (by hop
-  count), **Messages**. Refreshes every 60 s.
+  count). Refreshes every 60 s.
+- **Chat** tab (top bar, `http://10.10.10.133/#chat`): every known conversation, read-only.
+  - **Channels** configured on the radio (read from it on every connect), with their messages.
+  - **Heard, not readable**: channel traffic on the air for channels this radio has no key for,
+    listed by channel ID with a packet count.
+  - **Direct messages** to this node, one conversation per sender.
+  - Channel messages show the sender name (MeshCore puts it in the text as `Name: message`),
+    time, SNR and hops; day separators; refreshes every 20 s. The address keeps the open
+    conversation (`#chat/ch/0`, `#chat/dm/<id>`), so it can be bookmarked.
 - Follows the computer's light/dark setting.
 - The basemap, fonts, sprites and map libraries are all served from the container, so no
   internet access is needed to view it.
@@ -44,6 +52,33 @@ Refreshing the basemap later (inside the container, from the repo copy):
 ```bash
 OUT=/var/lib/meshcore-mapper/tiles bash /root/meshcore-mapper/deploy/fetch-tiles.sh
 ```
+
+## Sending messages (login)
+
+Viewing the map and chat needs no login. Sending does.
+
+- **Log in** button, top right. First login: password **`meshcore-mapper`**. That login can do
+  nothing until a new password is chosen (at least 10 characters, not the default). The
+  server enforces this, not only the page.
+- Then each conversation in **Chat** has a message box (Enter sends, Shift+Enter new line),
+  with a byte counter (limit 140 bytes; emoji count 4). A **Message** button on companion
+  nodes in the map's route card starts a direct-message conversation.
+- Your messages appear on the right with their status: waiting to send, sent (direct or
+  flood), **delivered** with round-trip time (DMs only), or not sent with the reason.
+  Channel messages have no delivery confirmation in MeshCore.
+- Limits: one message every 5 s, 30 per hour (shared airtime on the whole mesh).
+- Messages are sent as this node (ZingerC3), not as your phone node.
+- **Forgot the password:** `mesh reset-password` in the container (back to the default, all
+  sessions logged out, must be changed at the next login).
+- **Change it:** "Change password" next to Log out. Changing it logs out every other browser.
+
+Security notes:
+- Until someone logs in and changes the default password, anyone on the LAN who knows the
+  default could do that first. Log in once right after installing.
+- The site is plain HTTP on the LAN, so the password crosses the network unencrypted when
+  logging in. The session cookie is HttpOnly and SameSite=Strict, and every send needs a
+  custom header and matching Origin, so other websites cannot send through your browser.
+- After 5 wrong passwords from one address, logins from it are refused for 5 minutes.
 
 ## Day-to-day
 

@@ -4,6 +4,8 @@
 // maplibre-gl v6 has named exports only; there is no default export.
 import * as ml from './vendor/maplibre-gl.mjs';
 import { layoutRoute } from './route-layout.js';
+import { hideChat, onChatHashChange, showChat } from './chat.js';
+import { initAuth } from './auth.js';
 
 // MapLibre v6 loads its worker relative to its own bundle unless told otherwise. Must be
 // set before the first Map is constructed (taco-analyzer hit this as net::ERR_FAILED).
@@ -172,7 +174,11 @@ function renderRouteCard() {
     `<div class="muted small">${where} · first heard ${ago(node.first_heard)}</div></div>` +
     `<button class="close" title="close">×</button></div>` +
     (routes.length > 1 ? `<div class="route-tabs">${tabs}</div>` : '') +
-    body;
+    body +
+    // Companion (chat) nodes can receive direct messages; repeaters and rooms need logins of their own.
+    (node.node_type === 'chat'
+      ? `<p><a class="btn" href="#chat/dm/${esc(node.pubkey.slice(0, 12))}">Message ${esc(node.name || 'this node')}</a></p>`
+      : '');
   card.hidden = false;
 }
 
@@ -247,22 +253,6 @@ function renderPanel(d) {
 
   highlightRows();
   $('#updated').textContent = `updated ${new Date(d.generated_at * 1000).toLocaleTimeString()}`;
-}
-
-async function renderMessages() {
-  try {
-    const msgs = await (await fetch('api/messages')).json();
-    $('#tab-msgs').innerHTML = msgs.length
-      ? msgs
-          .map(
-            (m) => `<div class="msg"><div class="meta">${m.kind === 'dm' ? `DM from ${esc(m.sender)}` : `channel ${esc(m.channel_idx)}`}
-              · ${ago(m.received_at)}${m.snr != null ? ` · SNR ${esc(m.snr)}` : ''}</div>${esc(m.text)}</div>`,
-          )
-          .join('')
-      : `<p class="empty">No messages yet.</p>`;
-  } catch (e) {
-    $('#tab-msgs').innerHTML = `<p class="empty">Could not load messages: ${esc(e.message)}</p>`;
-  }
 }
 
 async function refresh(first) {
@@ -460,16 +450,47 @@ $('#route-card').addEventListener('click', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') clearSelection();
+  if (e.key === 'Escape' && currentView === 'map') clearSelection();
 });
 
 document.querySelectorAll('#tabs button').forEach((b) =>
   b.addEventListener('click', () => {
     document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('active', x === b));
-    for (const t of ['far', 'hops', 'msgs']) $(`#tab-${t}`).hidden = t !== b.dataset.tab;
-    if (b.dataset.tab === 'msgs') renderMessages();
+    for (const t of ['far', 'hops']) $(`#tab-${t}`).hidden = t !== b.dataset.tab;
   }),
 );
+
+// ------------------------------------------------------------------ Map / Chat views
+
+let currentView = null;
+
+function applyView() {
+  const view = location.hash.startsWith('#chat') ? 'chat' : 'map';
+  if (view === currentView) {
+    if (view === 'chat') onChatHashChange();
+    return;
+  }
+  currentView = view;
+  $('#view-map').hidden = view !== 'map';
+  $('#view-chat').hidden = view !== 'chat';
+  document.querySelectorAll('#views a').forEach((a) => a.classList.toggle('active', a.dataset.view === view));
+  if (view === 'chat') {
+    showChat();
+  } else {
+    hideChat();
+    // The map was laid out while hidden (zero size); let it measure again.
+    map?.resize();
+  }
+}
+
+// Clicking "Chat" while already in a conversation keeps that conversation.
+document.querySelector('#views a[data-view="chat"]').addEventListener('click', (e) => {
+  if (currentView === 'chat') e.preventDefault();
+});
+
+window.addEventListener('hashchange', applyView);
+initAuth();
+applyView();
 
 try {
   init();

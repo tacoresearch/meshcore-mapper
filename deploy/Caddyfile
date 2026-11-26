@@ -18,9 +18,11 @@
 		file_server
 	}
 
-	# The page itself
+	# The page itself. "no-cache" = always ask whether a file changed (a cheap 304 if not),
+	# so an update is picked up on the next reload instead of browsers running stale scripts.
 	handle {
 		root * /opt/meshcore-mapper/web
+		header Cache-Control "no-cache"
 		encode zstd gzip
 		file_server
 	}

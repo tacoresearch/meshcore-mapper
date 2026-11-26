@@ -12,7 +12,41 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <div id="layout">
+  <header id="topbar">
+    <b>Mesh reach</b>
+    <nav id="views">
+      <a href="#map" data-view="map" class="active">Map</a>
+      <a href="#chat" data-view="chat">Chat</a>
+    </nav>
+    <span id="station" class="muted"></span>
+    <button id="auth-change" class="link" hidden>Change password</button>
+    <button id="auth-btn" class="btn">Log in</button>
+  </header>
+
+  <dialog id="dlg-login">
+    <form method="dialog">
+      <h2>Log in to send messages</h2>
+      <p class="muted small">Viewing needs no login. Sending posts to the mesh as this node.</p>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <p class="error" hidden></p>
+      <div class="actions"><button type="button" class="cancel">Cancel</button><button type="submit" class="btn primary">Log in</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-password">
+    <form method="dialog">
+      <h2>Change password</h2>
+      <p class="forced-note small">You logged in with the default password. Choose a new one before sending anything.</p>
+      <label>Current password <input name="current" type="password" autocomplete="current-password"></label>
+      <label>New password <input name="new" type="password" autocomplete="new-password" minlength="10" required></label>
+      <label>New password again <input name="confirm" type="password" autocomplete="new-password" minlength="10" required></label>
+      <p class="muted small">At least 10 characters.</p>
+      <p class="error" hidden></p>
+      <div class="actions"><button type="button" class="cancel">Cancel</button><button type="submit" class="btn primary">Save</button></div>
+    </form>
+  </dialog>
+
+  <main id="view-map" class="view">
     <!-- Height set inline on purpose; see the note in app.css (taco-analyzer lesson). -->
     <div id="map-wrap">
       <div id="map" style="position:absolute; inset:0; width:100%; height:100%"></div>
@@ -43,20 +77,25 @@
 
     <aside id="panel">
       <header>
-        <h1>Mesh reach</h1>
-        <p id="station" class="muted"></p>
         <div id="stats"></div>
       </header>
       <nav id="tabs">
         <button data-tab="far" class="active">Furthest</button>
         <button data-tab="hops">No location</button>
-        <button data-tab="msgs">Messages</button>
       </nav>
       <div id="tab-far" class="tab"></div>
       <div id="tab-hops" class="tab" hidden></div>
-      <div id="tab-msgs" class="tab" hidden></div>
       <footer class="muted"><span id="updated"></span> · map data © OpenStreetMap</footer>
     </aside>
-  </div>
+  </main>
+
+  <main id="view-chat" class="view" hidden>
+    <aside id="chat-list"></aside>
+    <section id="chat-thread">
+      <header id="chat-title"><span class="muted">Pick a channel or conversation</span></header>
+      <div id="chat-messages"></div>
+      <footer id="compose"></footer>
+    </section>
+  </main>
 </body>
 </html>

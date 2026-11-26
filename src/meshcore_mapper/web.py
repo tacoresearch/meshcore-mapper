@@ -17,9 +17,10 @@ from collections import Counter
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
 
-from . import report
+from . import auth, report
 from .geo import bearing_deg, compass, distance_km
 from .store import Store
 
@@ -206,6 +207,174 @@ def map_data(store: Store) -> dict:
     }
 
 
+def _split_channel_text(text: str) -> tuple[str | None, str]:
+    """Channel messages arrive as 'SenderName: message' (MeshCore puts the name in the text)."""
+    name, sep, body = text.partition(": ")
+    if sep and name and len(name) <= 40:
+        return name, body
+    return None, text
+
+
+def _dm_name(store: Store, prefix: str) -> str:
+    m = store.db.execute("SELECT name FROM nodes WHERE pubkey LIKE ?", (prefix + "%",)).fetchone()
+    return m["name"] if m and m["name"] else f"#{prefix[:8]}"
+
+
+def chats(store: Store) -> dict:
+    """Every known conversation: radio channels, channels heard but not readable, and DMs."""
+    channels = []
+    known_hashes = set()
+    for c in store.db.execute("SELECT * FROM channels ORDER BY idx"):
+        known_hashes.add(c["hash"])
+        s = store.db.execute(
+            "SELECT COUNT(*) n, MAX(received_at) last FROM messages WHERE kind='channel' AND channel_idx=?", (c["idx"],)
+        ).fetchone()
+        last = store.db.execute(
+            "SELECT text FROM messages WHERE kind='channel' AND channel_idx=? ORDER BY received_at DESC LIMIT 1",
+            (c["idx"],),
+        ).fetchone()
+        heard = store.db.execute("SELECT COUNT(*) FROM packets WHERE channel_hash=?", (c["hash"],)).fetchone()[0]
+        channels.append(
+            {"idx": c["idx"], "name": c["name"], "hash": c["hash"], "messages": s["n"], "last_at": s["last"],
+             "last_text": last["text"] if last else None, "packets": heard}
+        )
+    # Channel messages stored before the channel list was read (or for a since-removed channel).
+    for r in store.db.execute(
+        "SELECT channel_idx, COUNT(*) n, MAX(received_at) last FROM messages WHERE kind='channel'"
+        " AND channel_idx NOT IN (SELECT idx FROM channels) GROUP BY channel_idx"
+    ):
+        channels.append({"idx": r["channel_idx"], "name": f"Channel {r['channel_idx']}", "hash": None,
+                         "messages": r["n"], "last_at": r["last"], "last_text": None, "packets": None})
+
+    encrypted = [
+        {"hash": r["channel_hash"], "packets": r["n"], "last_at": r["last"]}
+        for r in store.db.execute(
+            "SELECT channel_hash, COUNT(*) n, MAX(heard_at) last FROM packets"
+            " WHERE channel_hash IS NOT NULL GROUP BY channel_hash ORDER BY n DESC"
+        )
+        if r["channel_hash"] not in known_hashes
+    ]
+
+    # DM conversations: received (messages) and sent (outbox), one per 12-hex key prefix.
+    dms = []
+    for r in store.db.execute(
+        """SELECT prefix, SUM(n) n, MAX(last) last FROM (
+               SELECT sender_prefix prefix, COUNT(*) n, MAX(received_at) last FROM messages
+                   WHERE kind='dm' GROUP BY sender_prefix
+               UNION ALL
+               SELECT dest, COUNT(*), MAX(created_at) FROM outbox WHERE kind='dm' GROUP BY dest
+           ) WHERE prefix IS NOT NULL GROUP BY prefix ORDER BY last DESC"""
+    ):
+        last = store.db.execute(
+            """SELECT text, at, mine FROM (
+                   SELECT text, received_at at, 0 mine FROM messages WHERE kind='dm' AND sender_prefix=?
+                   UNION ALL SELECT text, created_at, 1 FROM outbox WHERE kind='dm' AND dest=?
+               ) ORDER BY at DESC LIMIT 1""",
+            (r["prefix"], r["prefix"]),
+        ).fetchone()
+        dms.append({"prefix": r["prefix"], "name": _dm_name(store, r["prefix"]),
+                    "messages": r["n"], "last_at": r["last"],
+                    "last_text": (("You: " if last["mine"] else "") + last["text"]) if last else None})
+    return {"channels": channels, "encrypted": encrypted, "dms": dms}
+
+
+def chat_thread(store: Store, channel: int | None = None, dm: str | None = None, limit: int = 500) -> dict:
+    if channel is not None:
+        c = store.db.execute("SELECT name FROM channels WHERE idx=?", (channel,)).fetchone()
+        title = c["name"] if c else f"Channel {channel}"
+        rows = store.db.execute(
+            "SELECT * FROM (SELECT * FROM messages WHERE kind='channel' AND channel_idx=?"
+            " ORDER BY received_at DESC LIMIT ?) ORDER BY received_at",
+            (channel, limit),
+        ).fetchall()
+    else:
+        title = _dm_name(store, dm)
+        rows = store.db.execute(
+            "SELECT * FROM (SELECT * FROM messages WHERE kind='dm' AND sender_prefix=?"
+            " ORDER BY received_at DESC LIMIT ?) ORDER BY received_at",
+            (dm, limit),
+        ).fetchall()
+    out = []
+    for r in rows:
+        if r["kind"] == "channel":
+            sender, text = _split_channel_text(r["text"])
+        else:
+            sender, text = title, r["text"]
+        out.append({"received_at": r["received_at"], "sender_ts": r["sender_ts"], "sender": sender,
+                    "text": text, "snr": r["snr"], "hops": r["hops"], "mine": False})
+
+    # Messages sent from this page, with their delivery status.
+    if channel is not None:
+        sent = store.db.execute("SELECT * FROM outbox WHERE kind='channel' AND channel_idx=? ORDER BY id DESC LIMIT ?",
+                                (channel, limit)).fetchall()
+    else:
+        sent = store.db.execute("SELECT * FROM outbox WHERE kind='dm' AND dest=? ORDER BY id DESC LIMIT ?",
+                                (dm, limit)).fetchall()
+    me = store.get_meta("self_name") or "this node"
+    for s in sent:
+        out.append({"received_at": s["created_at"], "sender": me, "text": s["text"], "mine": True,
+                    "id": s["id"], "status": s["status"], "error": s["error"], "rtt_ms": s["rtt_ms"],
+                    "route": s["route"], "attempts": s["attempts"]})
+    out.sort(key=lambda m: m["received_at"])
+    out = out[-limit:]
+    # Still in flight: queued/sending, or a DM sent but not yet confirmed. The page polls faster then.
+    in_flight = ("queued", "sending") if channel is not None else ("queued", "sending", "sent")
+    pending = any(m.get("mine") and m["status"] in in_flight for m in out)
+    return {"title": title, "kind": "channel" if channel is not None else "dm", "messages": out,
+            "pending": pending, "max_bytes": max_text_bytes(store, channel is not None)}
+
+
+# MeshCore text payloads are small. 140 bytes is a conservative cap for DMs; channel messages
+# also carry "<our name>: " inside the same payload.
+MAX_TEXT_BYTES = 140
+SEND_MIN_INTERVAL = 5  # s between messages
+SEND_MAX_PER_HOUR = 30
+
+
+def max_text_bytes(store: Store, channel: bool) -> int:
+    if not channel:
+        return MAX_TEXT_BYTES
+    name = (store.get_meta("self_name") or "").encode()
+    return max(40, min(MAX_TEXT_BYTES, 160 - len(name) - 2))
+
+
+def queue_send(store: Store, body: dict, client: str) -> dict:
+    """Validate a send request and put it in the outbox. Raises AuthError-like ValueError."""
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise SendError("Message is empty.")
+    text = text.strip()
+    if any(ord(ch) < 32 and ch not in "\n" for ch in text):
+        raise SendError("Message contains control characters.")
+    channel, dm = body.get("channel"), body.get("dm")
+    if isinstance(channel, int) and not isinstance(channel, bool):
+        if not store.db.execute("SELECT 1 FROM channels WHERE idx=?", (channel,)).fetchone():
+            raise SendError("That channel is not configured on the radio.")
+        kind, dest = "channel", None
+    elif isinstance(dm, str) and re.fullmatch(r"[0-9a-f]{12}", dm):
+        kind, dest, channel = "dm", dm, None
+    else:
+        raise SendError("Say where to send: channel (number) or dm (12 hex).")
+    limit = max_text_bytes(store, kind == "channel")
+    if len(text.encode()) > limit:
+        raise SendError(f"Message is {len(text.encode())} bytes; the limit is {limit}.")
+    now = time.time()
+    last = store.db.execute("SELECT MAX(created_at) FROM outbox").fetchone()[0]
+    if last and now - last < SEND_MIN_INTERVAL:
+        raise SendError(f"Slow down: one message every {SEND_MIN_INTERVAL} s (shared airtime).", 429)
+    hour = store.db.execute("SELECT COUNT(*) FROM outbox WHERE created_at > ?", (now - 3600,)).fetchone()[0]
+    if hour >= SEND_MAX_PER_HOUR:
+        raise SendError(f"Limit of {SEND_MAX_PER_HOUR} messages per hour reached.", 429)
+    oid = store.queue_message(kind, text, channel_idx=channel, dest=dest, client=client)
+    return {"id": oid, "status": "queued"}
+
+
+class SendError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
 def messages(store: Store, limit: int = 100) -> list[dict]:
     rows = store.db.execute("SELECT * FROM messages ORDER BY received_at DESC LIMIT ?", (limit,)).fetchall()
     out = []
@@ -221,26 +390,132 @@ def messages(store: Store, limit: int = 100) -> list[dict]:
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)$")
 
 
+CSRF_HEADER = "X-Requested-With"
+CSRF_VALUE = "meshcore-mapper"
+MAX_BODY = 4096
+
+
 def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
+    throttle = auth.LoginThrottle()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "meshcore-mapper"
 
         def log_message(self, fmt, *args):  # route through logging, quietly
             log.debug("%s %s", self.address_string(), fmt % args)
 
-        def _json(self, obj, status=HTTPStatus.OK):
+        def _json(self, obj, status=HTTPStatus.OK, cookie: str | None = None):
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
+            if cookie is not None:
+                self.send_header("Set-Cookie", cookie)
             self.end_headers()
             self.wfile.write(body)
+
+        # ---------------------------------------------------------- auth helpers
+        def _client(self) -> str:
+            # Behind Caddy (on 127.0.0.1) the real client is the last X-Forwarded-For entry,
+            # the one Caddy itself appended.
+            ip = self.client_address[0]
+            xff = self.headers.get("X-Forwarded-For")
+            if xff and ip in ("127.0.0.1", "::1"):
+                ip = xff.split(",")[-1].strip()
+            return ip
+
+        def _token(self) -> str | None:
+            c = SimpleCookie()
+            try:
+                c.load(self.headers.get("Cookie", ""))
+            except Exception:
+                return None
+            m = c.get(auth.COOKIE)
+            return m.value if m else None
+
+        def _cookie(self, token: str, max_age: int) -> str:
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            return f"{auth.COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+
+        def _cross_site_ok(self) -> bool:
+            """POSTs must come from this page: custom header (cross-site forms cannot set it
+            without a CORS preflight, which we never approve), JSON body, and matching Origin."""
+            if self.headers.get(CSRF_HEADER) != CSRF_VALUE:
+                return False
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return False
+            origin = self.headers.get("Origin")
+            if origin:
+                host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+                if urlparse(origin).netloc != host:
+                    return False
+            return True
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            try:
+                if not self._cross_site_ok():
+                    return self._json({"error": "request refused (cross-site check)"}, HTTPStatus.FORBIDDEN)
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > MAX_BODY:
+                    return self._json({"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError
+                except ValueError:
+                    return self._json({"error": "body must be a JSON object"}, HTTPStatus.BAD_REQUEST)
+
+                store = Store(db_path)
+                try:
+                    token = self._token()
+                    if path == "/api/login":
+                        pw = body.get("password")
+                        if not isinstance(pw, str):
+                            return self._json({"error": "password required"}, HTTPStatus.BAD_REQUEST)
+                        token, must_change = auth.login(store, pw, self._client(), throttle)
+                        log.info("login from %s%s", self._client(), " (default password)" if must_change else "")
+                        return self._json({"ok": True, "must_change": must_change},
+                                          cookie=self._cookie(token, auth.SESSION_DAYS * 86400))
+                    if path == "/api/logout":
+                        auth.logout(store, token)
+                        return self._json({"ok": True}, cookie=self._cookie("", 0))
+                    if path == "/api/password":
+                        cur, new = body.get("current"), body.get("new")
+                        if not isinstance(cur, str) or not isinstance(new, str):
+                            return self._json({"error": "current and new password required"}, HTTPStatus.BAD_REQUEST)
+                        auth.change_password(store, token, cur, new)
+                        log.info("password changed from %s", self._client())
+                        return self._json({"ok": True})
+                    if path == "/api/send":
+                        s = auth.session(store, token)
+                        if not s:
+                            return self._json({"error": "Log in to send."}, HTTPStatus.UNAUTHORIZED)
+                        if s["must_change"]:
+                            return self._json({"error": "Change the default password first."}, HTTPStatus.FORBIDDEN)
+                        return self._json(queue_send(store, body, self._client()))
+                    return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                finally:
+                    store.close()
+            except (auth.AuthError, SendError) as e:
+                return self._json({"error": str(e)}, e.status)
+            except Exception:
+                log.exception("request failed: %s", path)
+                return self._json({"error": "internal error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_GET(self):
             url = urlparse(self.path)
             path = url.path
             try:
+                if path == "/api/auth":
+                    store = Store(db_path)
+                    try:
+                        s = auth.session(store, self._token())
+                        # Deliberately does not reveal whether the default password is still set.
+                        return self._json({"logged_in": bool(s), "must_change": bool(s and s["must_change"])})
+                    finally:
+                        store.close()
                 if path == "/api/node":
                     key = parse_qs(url.query).get("key", [""])[0].lower()
                     if not re.fullmatch(r"[0-9a-f]{64}", key):
@@ -253,6 +528,26 @@ def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
                     if d is None:
                         return self._json({"error": "unknown node"}, HTTPStatus.NOT_FOUND)
                     return self._json(d)
+                if path == "/api/chats":
+                    store = Store(db_path)
+                    try:
+                        return self._json(chats(store))
+                    finally:
+                        store.close()
+                if path == "/api/chat":
+                    q = parse_qs(url.query)
+                    ch, dm = q.get("channel", [None])[0], q.get("dm", [None])[0]
+                    if ch is not None and re.fullmatch(r"\d{1,3}", ch):
+                        args = {"channel": int(ch)}
+                    elif dm is not None and re.fullmatch(r"[0-9a-f]{12}", dm.lower()):
+                        args = {"dm": dm.lower()}
+                    else:
+                        return self._json({"error": "need channel=<number> or dm=<12 hex>"}, HTTPStatus.BAD_REQUEST)
+                    store = Store(db_path)
+                    try:
+                        return self._json(chat_thread(store, **args))
+                    finally:
+                        store.close()
                 if path == "/api/map":
                     store = Store(db_path)
                     try:
@@ -310,6 +605,7 @@ def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
                 self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-cache")  # same as the Caddy config: no stale scripts
             self.send_header("Content-Length", str(end - start + 1))
             self.end_headers()
             with open(target, "rb") as fh:

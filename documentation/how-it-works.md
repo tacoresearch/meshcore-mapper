@@ -18,9 +18,12 @@ Frames: host to radio `<` + uint16 LE length + payload; radio to host `>` + uint
 | 0x01 | CMD_APP_START | start session; reply 0x05 self-info (key, name, radio settings, location) |
 | 0x16 | CMD_DEVICE_QUERY | firmware version, board, max contacts |
 | 0x0A | CMD_SYNC_NEXT_MESSAGE | pull one queued message; 0x0A reply = none left |
-| 0x02 | CMD_SEND_TXT_MSG | send a DM (used manually, not by the service) |
+| 0x02 | CMD_SEND_TXT_MSG | DM `[txt_type][attempt][timestamp u32][recipient key prefix 6][text]`; reply 0x06 SENT `[flood][ack 4][timeout u32]`, later push 0x82 with the same ack when delivered (verified) |
 | 0x07 | CMD_SEND_SELF_ADVERT | advertise (arg 1 = flood) |
+| 0x03 | CMD_SEND_CHANNEL_TXT_MSG | `[txt_type][channel][timestamp u32][text]`; reply OK or ERR `[SPECULATION: not yet run on the radio]` |
+| 0x05 / 0x06 | CMD_GET/SET_DEVICE_TIME | clock read (reply 0x09) and set from the host on every connect (verified) |
 | 0x0E | CMD_SET_ADVERT_LATLON | set the radio's location |
+| 0x1F | CMD_GET_CHANNEL | one channel slot; reply 0x12 `[idx][name 32][key 16]` (verified on the radio) |
 | 0x26 | CMD_SET_OTHER_PARAMS | `[manual_add, telemetry, advert_loc_policy, multi_acks]` |
 | 0x88 | PUSH_RX_LOG | every received packet: `[snr*4][rssi][raw packet]` |
 | 0x83 | PUSH_MSG_WAITING | a message is queued; triggers a sync |
@@ -47,6 +50,18 @@ Advert payload: public key (32), timestamp (4), signature (64), flags (1), then 
 lat/lon (int32 x 1e6 each, flag 0x10), two optional feature words (0x20, 0x40), name (0x80).
 The low 4 bits of flags are the node type (1 chat, 2 repeater, 3 room, 4 sensor).
 
+## Channels
+
+Group messages (`grp_txt`, `grp_data`) carry a 1-byte channel ID as the first payload byte:
+the first byte of SHA-256 of the channel key. Verified on 2026-11-26: the radio's "Public"
+channel key hashes to `11`, and both group packets logged on the mesh started with `11`.
+
+On every connect the logger asks the radio for each channel slot (`CMD_GET_CHANNEL`, 40 slots
+on this firmware), stores the name and derived ID, and drops the key. Each group packet's ID is
+stored in `packets.channel_hash`, so the Chat view can list channels that are active on the air
+but not configured on this radio. Different keys can share an ID (it is 1 byte), so an ID is a
+hint, not an identity.
+
 ## Why adverts give us routes
 
 Each repeater that forwards a flood packet adds its hash to the path. So a flood advert from
@@ -64,6 +79,9 @@ hash. Reports show ambiguous hops as `NameA|NameB` and unknown ones as `#3f`.
 | `receptions` | each advert reception: route, hops, SNR, RSSI; unique per (node, advert, path) |
 | `packets` | every raw packet heard, decoded fields + raw bytes |
 | `messages` | DMs to this node and channel messages it can decrypt |
+| `channels` | channels configured on the radio: slot, name, 1-byte channel ID. **The channel key is never stored.** |
+| `outbox` | messages sent from the web page: text, destination, status, attempts, route, round-trip time, error |
+| `sessions` | web logins: SHA-256 of the session token (never the token), expiry, must-change flag |
 | `meta` | home location, this node's identity and radio settings |
 
 An older advert (lower timestamp) never overwrites a newer name or location.
@@ -76,7 +94,17 @@ An older advert (lower timestamp) never overwrites a newer name or location.
 |---|---|
 | `/api/map` | home, listening node, located nodes (distance, direction, best route as names and as map coordinates), unlocated nodes, hop-to-hop links with counts, totals |
 | `/api/node?key=<pubkey>` | one node and every distinct route it was heard over, each hop with a status (below) |
+| `/api/chats` | channels (name, message count, last message, packets heard), channels heard but not readable (by channel ID), DM conversations |
+| `/api/chat?channel=<idx>` / `?dm=<12 hex>` | one conversation, oldest first (latest 500); channel messages split into sender and text |
 | `/api/messages` | latest 100 messages, with sender names where known |
+| `GET /api/auth` | `{logged_in, must_change}` (does not reveal whether the default password is still set) |
+| `POST /api/login` `{password}` | sets the session cookie; `must_change` true for the default password |
+| `POST /api/password` `{current, new}` | change; ends every other session |
+| `POST /api/logout` | |
+| `POST /api/send` `{text, channel}` or `{text, dm}` | puts the message in the outbox; needs a session that is not `must_change` |
+
+Every POST must carry `X-Requested-With: meshcore-mapper` and `Content-Type: application/json`,
+and an `Origin` matching the host if the browser sends one. Otherwise 403.
 | `/api/health` | `{"ok": true}` |
 
 Hop status in `/api/node`:
@@ -98,6 +126,31 @@ both ends have a known location.
 The page (`web/`) is plain HTML and JavaScript modules, no build step. Map libraries are vendored
 in `web/vendor/` (see `VERSIONS.txt`). Everything shown from the mesh (names, messages) is
 HTML-escaped, because it comes from other people's radios.
+
+## Sending
+
+Only the listener talks to the radio, so the web service never sends directly:
+
+```
+page --POST /api/send--> web service --INSERT--> outbox (SQLite) <--polled every 1 s-- listener --> radio
+```
+
+The listener runs one radio command at a time, because several replies (OK, ERR) look the same
+whatever the command was. Order when idle: set clock, channel scan, download queued messages,
+then the next outbox message. A command with no reply in 15 s is given up on.
+
+Outbox status: `queued` -> `sending` -> `sent` -> `delivered` (DMs, when the recipient's ack
+arrives) or `failed` (reason in `error`). A DM with no ack within max(10 s, 2x the radio's
+estimate) is retried, up to 3 tries. Messages left `sending` by a crash are marked failed at
+the next start rather than sent twice.
+
+Login: one shared password, stored as a scrypt hash in `meta.auth_hash`; absent means the
+default `meshcore-mapper`, which only allows changing the password. Sessions are random tokens
+in an HttpOnly, SameSite=Strict cookie; the database stores only their SHA-256.
+
+`[SPECULATION]` Text limits: 140 bytes for DMs, and for channels 160 minus the node's name and
+": " (the radio puts its name in the channel text). Chosen conservatively; not measured against
+the firmware.
 
 ## Known limits
 

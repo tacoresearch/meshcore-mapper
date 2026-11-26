@@ -80,7 +80,49 @@ CREATE TABLE IF NOT EXISTS messages (
     snr            REAL,
     text           TEXT NOT NULL
 );
+
+-- Channels configured on the radio. The channel key is never stored; `hash` is the
+-- 1-byte channel ID (first byte of sha256(key)) that group packets carry on the air.
+CREATE TABLE IF NOT EXISTS channels (
+    idx         INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    hash        TEXT,
+    updated_at  REAL NOT NULL
+);
+
+-- Web logins (send features). Only a SHA-256 of the session token is stored.
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash   TEXT PRIMARY KEY,
+    created_at   REAL NOT NULL,
+    expires_at   REAL NOT NULL,
+    must_change  INTEGER NOT NULL,
+    client       TEXT
+);
+
+-- Messages written by the web page, sent by the listener (the only process using the radio).
+-- status: queued -> sending -> sent -> delivered   (DMs; channel messages stop at sent)
+--         any step -> failed (error says why)
+CREATE TABLE IF NOT EXISTS outbox (
+    id            INTEGER PRIMARY KEY,
+    created_at    REAL NOT NULL,
+    kind          TEXT NOT NULL,        -- 'dm' or 'channel'
+    channel_idx   INTEGER,
+    dest          TEXT,                 -- dm: 12-hex prefix of the recipient's public key
+    text          TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'queued',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    expected_ack  TEXT,
+    route         TEXT,                 -- 'direct' or 'flood', as reported by the radio
+    sent_at       REAL,
+    done_at       REAL,
+    rtt_ms        INTEGER,
+    error         TEXT,
+    client        TEXT
+);
+CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
 """
+
+GROUP_PAYLOADS = ("grp_txt", "grp_data")
 
 
 class Store:
@@ -91,6 +133,32 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(packets)")}
+        if "channel_hash" not in cols:
+            # v0.1 databases: add the column and fill it in from the stored raw packets.
+            from .packets import DecodeError, decode_packet
+
+            with self.db:
+                try:
+                    self.db.execute("ALTER TABLE packets ADD COLUMN channel_hash TEXT")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):
+                        raise
+                    return  # another process (listener vs web) migrated first
+                rows = self.db.execute(
+                    "SELECT id, raw FROM packets WHERE payload_type IN (?, ?)", GROUP_PAYLOADS
+                ).fetchall()
+                for pid, raw in rows:
+                    try:
+                        p = decode_packet(raw)
+                    except DecodeError:
+                        continue
+                    if p.payload:
+                        self.db.execute("UPDATE packets SET channel_hash = ? WHERE id = ?", (p.payload[:1].hex(), pid))
+        self.db.execute("CREATE INDEX IF NOT EXISTS packets_channel_hash ON packets(channel_hash)")
 
     def close(self) -> None:
         self.db.close()
@@ -108,9 +176,12 @@ class Store:
     def record_packet(self, rx: RxLog, pkt: Packet | None, error: str | None, heard_at: float | None = None) -> None:
         heard_at = heard_at or time.time()
         with self.db:
+            channel_hash = None
+            if pkt and pkt.payload_name in GROUP_PAYLOADS and pkt.payload:
+                channel_hash = pkt.payload[:1].hex()
             self.db.execute(
-                "INSERT INTO packets(heard_at, route, payload_type, hops, path, snr, rssi, raw, decode_error)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO packets(heard_at, route, payload_type, hops, path, snr, rssi, raw, decode_error,"
+                " channel_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     heard_at,
                     pkt.route_name if pkt else None,
@@ -121,6 +192,7 @@ class Store:
                     rx.rssi,
                     rx.raw,
                     error,
+                    channel_hash,
                 ),
             )
             if pkt and pkt.advert:
@@ -196,6 +268,47 @@ class Store:
                     msg.text,
                 ),
             )
+
+    def set_channel(self, idx: int, name: str | None, hash_hex: str | None, configured: bool) -> None:
+        with self.db:
+            if configured:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO channels(idx, name, hash, updated_at) VALUES (?, ?, ?, ?)",
+                    (idx, name or f"Channel {idx}", hash_hex, time.time()),
+                )
+            else:
+                self.db.execute("DELETE FROM channels WHERE idx = ?", (idx,))
+
+    # outbox ---------------------------------------------------------------
+    def queue_message(self, kind: str, text: str, channel_idx: int | None = None, dest: str | None = None,
+                      client: str | None = None) -> int:
+        with self.db:
+            cur = self.db.execute(
+                "INSERT INTO outbox(created_at, kind, channel_idx, dest, text, client) VALUES (?, ?, ?, ?, ?, ?)",
+                (time.time(), kind, channel_idx, dest, text, client),
+            )
+        return cur.lastrowid
+
+    def next_outbox(self):
+        return self.db.execute("SELECT * FROM outbox WHERE status = 'queued' ORDER BY id LIMIT 1").fetchone()
+
+    def outbox_update(self, oid: int, **fields) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self.db:
+            self.db.execute(f"UPDATE outbox SET {cols} WHERE id = ?", (*fields.values(), oid))
+
+    def outbox_recover(self) -> int:
+        """At listener start: anything left mid-send by a previous run is marked failed rather
+        than sent twice."""
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE outbox SET status = 'failed', done_at = ?, error = 'logger restarted while sending'"
+                " WHERE status = 'sending'",
+                (time.time(),),
+            )
+        return cur.rowcount
 
     # reads ----------------------------------------------------------------
     def nodes_with_prefix(self, prefix_hex: str) -> list[sqlite3.Row]:

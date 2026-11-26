@@ -177,6 +177,8 @@ say "Checking"
 FAIL=0
 check() { if eval "$2" >/dev/null 2>&1; then printf '   ok    %s\n' "$1"; else printf '   FAIL  %s\n' "$1"; FAIL=1; fi; }
 sleep 2
+# Caddy was just reloaded; give it a few seconds rather than failing on the first try.
+RETRY="--retry 5 --retry-delay 1 --retry-all-errors"
 check "listener service running"     "systemctl is-active --quiet meshcore-mapper"
 check "web API service running"      "systemctl is-active --quiet meshcore-mapper-web"
 check "backup timer scheduled"       "systemctl is-active --quiet meshcore-mapper-backup.timer"
@@ -184,10 +186,10 @@ check "API answers"                  "curl -fsS --retry 5 --retry-delay 1 --retr
 check "database readable"            "$OPT/.venv/bin/meshcore-mapper verify $VAR/mesh.db"
 if [[ $MAP == yes ]]; then
     check "caddy running"            "systemctl is-active --quiet caddy"
-    check "map page served"          "curl -fsS http://127.0.0.1/ | grep -q 'Mesh reach'"
-    check "API through caddy"        "curl -fsS http://127.0.0.1/api/map"
+    check "map page served"          "curl -fsS $RETRY http://127.0.0.1/ | grep -q 'Mesh reach'"
+    check "API through caddy"        "curl -fsS $RETRY http://127.0.0.1/api/map"
     if [[ -f "$VAR/tiles/basemap.pmtiles" ]]; then
-        check "basemap range request" "curl -fsS -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-126' http://127.0.0.1/tiles/basemap.pmtiles | grep -q 206"
+        check "basemap range request" "curl -fsS $RETRY -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-126' http://127.0.0.1/tiles/basemap.pmtiles | grep -q 206"
     fi
 fi
 [[ -e "$PORT" ]] || printf '   note  radio not present at %s\n' "$PORT"

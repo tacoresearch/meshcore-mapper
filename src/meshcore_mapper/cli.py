@@ -50,6 +50,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("verify", help="check a database or backup is intact; exit 1 if not")
     p.add_argument("file")
 
+    sub.add_parser("reset-password",
+                   help="web login back to the default password (must be changed at next login); ends all sessions")
+
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if hasattr(sys.stdout, "reconfigure"):
@@ -91,6 +94,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(report.format_paths(store, m["pubkey"]))
         elif args.cmd == "summary":
             print(report.summary(store))
+        elif args.cmd == "reset-password":
+            from . import auth
+
+            auth.reset_password(store)
+            print(f"web password reset to the default ({auth.DEFAULT_PASSWORD}); it must be changed at the next login")
         elif args.cmd == "web":
             from . import web
 
