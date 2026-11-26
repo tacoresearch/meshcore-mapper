@@ -1,0 +1,116 @@
+:root {
+  --bg: #ffffff;
+  --fg: #111827;
+  --muted: #6b7280;
+  --card: rgba(255, 255, 255, 0.95);
+  --border: #e5e7eb;
+  --hover: #f3f4f6;
+  --accent: #f97316;
+  --repeater: #2563eb;
+  --chat: #16a34a;
+  --room: #9333ea;
+  --sensor: #ea580c;
+  --link: #64748b;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f172a;
+    --fg: #e5e7eb;
+    --muted: #94a3b8;
+    --card: rgba(15, 23, 42, 0.95);
+    --border: #334155;
+    --hover: #1e293b;
+    --link: #94a3b8;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+
+#layout { display: flex; height: 100vh; }
+/*
+ * #map-wrap gets its size from flex, and #map is sized inline. taco-analyzer found that
+ * MapLibre's unlayered `.maplibregl-map { position: relative }` overrides class-based
+ * positioning, which collapsed the map to zero height. Inline styles avoid that.
+ */
+#map-wrap { position: relative; flex: 1; min-width: 0; }
+#panel { width: 380px; display: flex; flex-direction: column; border-left: 1px solid var(--border); }
+
+@media (max-width: 800px) {
+  #layout { flex-direction: column; }
+  #map-wrap { flex: none; height: 60vh; }
+  #panel { width: auto; flex: 1; min-height: 0; border-left: 0; border-top: 1px solid var(--border); }
+}
+
+.overlay { position: absolute; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--bg) 85%, transparent); }
+.overlay[hidden] { display: none; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.overlay .card { max-width: 28rem; text-align: center; }
+.overlay h2 { margin: 0 0 4px; font-size: 14px; }
+.muted { color: var(--muted); }
+code { font-size: 12px; }
+
+#legend { position: absolute; left: 12px; bottom: 36px; z-index: 5; font-size: 12px; display: grid; gap: 3px; }
+.dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.25); }
+.dot.home { background: #111827; border-color: #facc15; }
+.line { display: inline-block; width: 18px; height: 3px; background: var(--link); margin-right: 6px; vertical-align: 3px; border-radius: 2px; }
+
+.bbox { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; border-radius: 3px; background: #111827; border: 2px solid var(--accent); position: relative; }
+.bbox::after { content: ""; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 50%; background: #fff; }
+
+/* Route card: top-left of the map */
+#route-card { position: absolute; left: 12px; top: 12px; z-index: 6; width: 320px; max-height: calc(100% - 24px); overflow: auto; font-size: 13px; }
+#route-card[hidden] { display: none; }
+#route-card .card-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+#route-card .close { font: inherit; font-size: 18px; line-height: 1; border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; }
+.small { font-size: 11.5px; }
+.route-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 2px; }
+.route-tabs button { font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: none; color: var(--muted); cursor: pointer; }
+.route-tabs button.active { color: var(--fg); background: var(--hover); border-color: var(--accent); }
+ol.hops { list-style: none; margin: 10px 0 6px; padding: 0; }
+ol.hops li { display: flex; gap: 10px; position: relative; padding-bottom: 10px; }
+ol.hops li:not(:last-child)::before { content: ""; position: absolute; left: 6px; top: 16px; bottom: 0; border-left: 2px solid var(--accent); }
+ol.hops li.blackbox:not(:last-child)::before, ol.hops li:has(+ li.blackbox)::before { border-left-style: dashed; }
+ol.hops .mark { flex: none; width: 14px; height: 14px; margin-top: 2px; border-radius: 50%; border: 3px solid var(--accent); background: var(--bg); }
+ol.hops li.home .mark { background: #111827; border-color: #facc15; }
+ol.hops li.blackbox .mark { border-radius: 3px; background: #111827; position: relative; }
+ol.hops li.blackbox .mark::after { content: ""; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 50%; background: #fff; }
+ol.hops b { font-weight: 600; word-break: break-word; }
+
+@media (max-width: 800px) {
+  #route-card { width: auto; right: 12px; max-height: 45%; }
+}
+
+#panel header { padding: 12px 14px 6px; }
+#panel h1 { margin: 0; font-size: 17px; }
+#station { margin: 2px 0 8px; font-size: 12px; }
+#stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.stat { border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
+.stat b { display: block; font-size: 16px; }
+.stat span { font-size: 11px; color: var(--muted); }
+
+#tabs { display: flex; gap: 4px; padding: 6px 14px; border-bottom: 1px solid var(--border); }
+#tabs button { font: inherit; font-size: 13px; padding: 4px 10px; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+#tabs button.active { color: var(--fg); border-color: var(--border); background: var(--hover); }
+
+.tab { flex: 1; overflow: auto; min-height: 0; }
+.tab[hidden] { display: none; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { position: sticky; top: 0; background: var(--bg); text-align: left; font-weight: 600; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
+td { padding: 5px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+tr.row { cursor: pointer; }
+tr.row:hover, tr.row.selected { background: var(--hover); }
+.route { font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+.type { font-size: 10px; padding: 0 5px; border-radius: 9px; color: #fff; margin-left: 4px; vertical-align: 1px; }
+.empty { padding: 16px 14px; color: var(--muted); }
+
+.msg { padding: 8px 14px; border-bottom: 1px solid var(--border); }
+.msg .meta { font-size: 11px; color: var(--muted); }
+
+#panel footer { padding: 6px 14px; font-size: 11px; border-top: 1px solid var(--border); }
+
+.maplibregl-popup-content { background: var(--card); color: var(--fg); font: 500 13px/1.35 system-ui, sans-serif; }
+.maplibregl-popup-tip { border-top-color: var(--card) !important; }
+.popup-sub { opacity: .75; font-weight: 400; }

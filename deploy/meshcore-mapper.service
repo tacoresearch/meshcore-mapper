@@ -1,0 +1,19 @@
+[Unit]
+Description=MeshCore mesh logger (meshcore-mapper)
+After=network.target dev-meshcore.device
+Wants=dev-meshcore.device
+
+[Service]
+Type=simple
+User=meshcore
+Group=dialout
+WorkingDirectory=/var/lib/meshcore-mapper
+Environment=MESHCORE_MAPPER_DB=/var/lib/meshcore-mapper/mesh.db
+Environment=MESHCORE_MAPPER_PORT=/dev/meshcore
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/meshcore-mapper/.venv/bin/meshcore-mapper listen
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

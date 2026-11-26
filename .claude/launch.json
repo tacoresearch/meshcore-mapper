@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "map-demo",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "meshcore_mapper", "--db", "data/demo.db", "web", "--port", "8091", "--static", "web", "--tiles", "data/tiles-dev"],
+      "port": 8091
+    }
+  ]
+}

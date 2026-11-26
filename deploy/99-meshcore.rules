@@ -1,0 +1,3 @@
+# Give the RAK4631 (Adafruit nRF52840 USB ID 239a:8029) a stable name: /dev/meshcore
+# and tag it so systemd can order the service after it.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", ATTRS{idProduct}=="8029", SYMLINK+="meshcore", GROUP="dialout", MODE="0660", TAG+="systemd"

@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Local databases and raw captures (contain other people's node data)
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
