@@ -6,3 +6,4 @@ Caddyfile text eol=lf
 deploy/mesh-backup text eol=lf
 deploy/mesh-restore text eol=lf
 *.timer text eol=lf
+tools/prepublish-check.sh text eol=lf

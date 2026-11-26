@@ -49,3 +49,4 @@ On a development machine: `pip install -e .[test]`, `pytest`, `meshcore-mapper l
 - [How it works](documentation/how-it-works.md): protocol, packet format, database, map API
 - [Deployment](documentation/deployment.md): the eliteboard container, web map, updates, rebuilding
 - [Daily logs](documentation/log/): everything done, including mistakes
+- [Publishing](documentation/publishing.md): what to remove before making the repo public, and the check script

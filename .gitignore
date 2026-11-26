@@ -12,3 +12,18 @@ data/
 *.db-journal
 *.db-wal
 *.db-shm
+*.db.gz
+*.jsonl
+
+# Basemaps (hundreds of MB, downloaded by deploy/fetch-tiles.sh)
+tiles/
+*.pmtiles
+
+# Secrets and personal settings
+.env
+.env.*
+.claude/settings.local.json
+
+# Local, never committed: site-specific notes and the pre-publish search list
+*.local.md
+.publish-check.local
