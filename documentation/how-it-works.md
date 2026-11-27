@@ -20,7 +20,7 @@ Frames: host to radio `<` + uint16 LE length + payload; radio to host `>` + uint
 | 0x0A | CMD_SYNC_NEXT_MESSAGE | pull one queued message; 0x0A reply = none left |
 | 0x02 | CMD_SEND_TXT_MSG | DM `[txt_type][attempt][timestamp u32][recipient key prefix 6][text]`; reply 0x06 SENT `[flood][ack 4][timeout u32]`, later push 0x82 with the same ack when delivered (verified) |
 | 0x07 | CMD_SEND_SELF_ADVERT | advertise (arg 1 = flood) |
-| 0x03 | CMD_SEND_CHANNEL_TXT_MSG | `[txt_type][channel][timestamp u32][text]`; reply OK or ERR `[SPECULATION: not yet run on the radio]` |
+| 0x03 | CMD_SEND_CHANNEL_TXT_MSG | `[txt_type][channel][timestamp u32][text]`; reply OK or ERR (verified 2026-11-27: a Public post from the phone, OK on the first try) |
 | 0x05 / 0x06 | CMD_GET/SET_DEVICE_TIME | clock read (reply 0x09) and set from the host on every connect (verified) |
 | 0x0E | CMD_SET_ADVERT_LATLON | set the radio's location |
 | 0x1F | CMD_GET_CHANNEL | one channel slot; reply 0x12 `[idx][name 32][key 16]` (verified on the radio) |
@@ -43,8 +43,9 @@ path       one hash per repeater, origin side first
 payload
 ```
 
-`[SPECULATION]` bits 6-7 of `path_len` give the hash size minus 1 (multi-byte hashes). Every
-real packet observed so far had 0 hops, so this is unit-tested on synthetic data only.
+Bits 6-7 of `path_len` give the hash size minus 1. **Verified 2026-11-27** on real traffic via
+ZP69: paths with 2-byte repeater IDs (e.g. `9f76,3d7d,...,9b26`, 9 and 14 hops) and with 1-byte
+IDs (`5b,2e,88,9b`) both decode into consistent routes ending at the same nearby repeater.
 
 Advert payload: public key (32), timestamp (4), signature (64), flags (1), then optional
 lat/lon (int32 x 1e6 each, flag 0x10), two optional feature words (0x20, 0x40), name (0x80).
@@ -126,6 +127,27 @@ both ends have a known location.
 The page (`web/`) is plain HTML and JavaScript modules, no build step. Map libraries are vendored
 in `web/vendor/` (see `VERSIONS.txt`). Everything shown from the mesh (names, messages) is
 HTML-escaped, because it comes from other people's radios.
+
+## Contact list import
+
+`CMD_GET_CONTACTS` (0x04) -> `0x02 [count]`, one `0x03` frame per contact (148 bytes:
+`[pubkey 32][type][flags][out_path_len][out_path 64][name 32][last_advert u32][lat i32][lon i32]
+[lastmod u32]`), then `0x04`. Verified on ZP69 (2026-11-27): 350 announced, 350 read; all 309
+locations inside the expected region.
+
+The web page queues a `radio_jobs` row; the listener runs it when the radio is free (same
+one-command-at-a-time queue as sending). Each contact becomes or updates a node with
+`from_contacts = 1`, its route in `contact_path`, and `contact_synced_at`:
+- new node: inserted (first/last heard = its advert time, or the import time if its clock is
+  implausible);
+- existing node: name/type/location only replaced if the contact's advert is **newer** than the
+  newest advert heard live.
+
+Nodes known only from the contact list show "(contact list)" on the map; their route is the
+radio's stored route when it has one. `out_path_len` 0xFF means no known route: on ZP69 that was
+349 of 350 contacts (a route is learned only after exchanging messages with a node).
+`[SPECULATION]` stored routes run radio-side first and are reversed for display; with a single
+(direct) route available this could not be checked.
 
 ## Sending
 

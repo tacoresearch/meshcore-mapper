@@ -7,7 +7,9 @@
 #
 # Options:
 #   --home LAT,LON       listening location, for distances (can also be set later: mesh set-home)
-#   --port DEVICE        radio serial device (default: auto-detect, see below)
+#   --port DEVICE        radio serial device (default: auto-detect, see below), or
+#                        ble:AA:BB:CC:DD:EE:FF for a radio over Bluetooth (pair it first, see
+#                        documentation/bluetooth.md; needs a VM or bare metal, not a container)
 #   --no-map             logger only: no Caddy, no web map, no tiles
 #   --tiles-from DIR     copy the basemap from DIR (basemap.pmtiles, fonts/, sprites/) instead of downloading
 #   --skip-tiles         don't fetch tiles now (map shows no basemap until deploy/fetch-tiles.sh is run)
@@ -17,8 +19,10 @@
 # Radio port auto-detect: in a container, the passed-through /dev/serial/by-id/*RAK4631*
 # device; otherwise a udev rule creates /dev/meshcore for USB ID 239a:8029.
 #
-# Installs (apt): python3 python3-venv rsync curl, plus caddy unless --no-map.
-# Downloads: pyserial from PyPI; the basemap (~950 MB) unless --tiles-from/--skip-tiles.
+# Installs (apt): python3 python3-venv rsync curl, plus caddy unless --no-map, plus bluez for
+# a Bluetooth radio.
+# Downloads: pyserial (and bleak for Bluetooth) from PyPI; the basemap (~950 MB) unless
+# --tiles-from/--skip-tiles.
 set -euo pipefail
 
 HOME_LL=""
@@ -38,7 +42,7 @@ while [[ $# -gt 0 ]]; do
         --skip-tiles) SKIP_TILES=yes; shift ;;
         --backup-keep) BACKUP_KEEP="$2"; shift 2 ;;
         --restore) RESTORE="$2"; shift 2 ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -73,13 +77,26 @@ if [[ -z "$PORT" ]]; then
         PORT=/dev/meshcore
     fi
 fi
-say "container: $IN_CONTAINER   radio port: $PORT   map: $MAP"
-[[ -e "$PORT" ]] || echo "   (radio not present at $PORT right now; the listener keeps retrying until it is)"
+BLE=no
+BLE_MAC=""
+if [[ "${PORT,,}" == ble:* ]]; then
+    BLE=yes
+    BLE_MAC="${PORT:4}"
+    BLE_MAC="${BLE_MAC^^}"
+    [[ "$BLE_MAC" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || die "--port ble: needs a Bluetooth address like ble:AA:BB:CC:DD:EE:FF"
+    [[ $IN_CONTAINER == yes ]] && die "Bluetooth does not work inside a container (see documentation/bluetooth.md); use a VM"
+    PORT="ble:$BLE_MAC"
+fi
+say "container: $IN_CONTAINER   radio: $PORT   map: $MAP"
+if [[ $BLE == no && ! -e "$PORT" ]]; then
+    echo "   (radio not present at $PORT right now; the listener keeps retrying until it is)"
+fi
 
 # ---------------------------------------------------------------- packages
 say "Installing packages"
 PKGS=(python3 python3-venv rsync curl)
 [[ $MAP == yes ]] && PKGS+=(caddy)
+[[ $BLE == yes ]] && PKGS+=(bluez)
 apt-get update -q >/dev/null
 apt-get install -y -q "${PKGS[@]}" >/dev/null
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10+ required"
@@ -96,7 +113,13 @@ chmod 750 "$VAR/backups"
 install -d "$OPT"
 rsync -a --delete --exclude .git --exclude data --exclude .venv --exclude '*.egg-info' --exclude __pycache__ "$REPO"/ "$OPT"/
 [[ -x "$OPT/.venv/bin/python" ]] || python3 -m venv "$OPT/.venv"
-"$OPT/.venv/bin/pip" install -q --upgrade "$OPT"
+if [[ $BLE == yes ]]; then
+    "$OPT/.venv/bin/pip" install -q --upgrade "$OPT[ble]"
+    # BlueZ's D-Bus policy lets the 'bluetooth' group use the adapter.
+    id -nG meshcore | grep -qw bluetooth || usermod -aG bluetooth meshcore
+else
+    "$OPT/.venv/bin/pip" install -q --upgrade "$OPT"
+fi
 
 ln -sf "$OPT/.venv/bin/meshcore-mapper" /usr/local/bin/meshcore-mapper
 install -m 755 "$REPO/deploy/mesh-backup" /usr/local/bin/mesh-backup
@@ -126,12 +149,17 @@ else
     sed -e '/dev-meshcore.device/d' \
         -e "s|^Environment=MESHCORE_MAPPER_PORT=.*|Environment=MESHCORE_MAPPER_PORT=$PORT|" \
         "$REPO/deploy/meshcore-mapper.service" > "$UNIT"
+    if [[ $BLE == yes ]]; then  # start after the Bluetooth stack
+        sed -i -e 's|^After=network.target.*|After=network.target bluetooth.service|' \
+               -e '/^After=/a Wants=bluetooth.service' "$UNIT"
+    fi
     chmod 644 "$UNIT"
 fi
 for f in meshcore-mapper-web.service meshcore-mapper-backup.service meshcore-mapper-backup.timer; do
     install -m 644 "$REPO/deploy/$f" "/etc/systemd/system/$f"
 done
 systemctl daemon-reload
+START="$(date '+%Y-%m-%d %H:%M:%S')"
 systemctl enable -q meshcore-mapper meshcore-mapper-web meshcore-mapper-backup.timer
 systemctl restart meshcore-mapper meshcore-mapper-web
 systemctl start meshcore-mapper-backup.timer
@@ -184,15 +212,28 @@ check "web API service running"      "systemctl is-active --quiet meshcore-mappe
 check "backup timer scheduled"       "systemctl is-active --quiet meshcore-mapper-backup.timer"
 check "API answers"                  "curl -fsS --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:8081/api/health"
 check "database readable"            "$OPT/.venv/bin/meshcore-mapper verify $VAR/mesh.db"
+if [[ $BLE == yes ]]; then
+    check "radio paired over Bluetooth" "bluetoothctl info $BLE_MAC | grep 'Paired: yes' >/dev/null"
+fi
+# The listener logs "connected to <name>" once the radio answers. Bluetooth can take ~20 s.
+radio_connected() {
+    local i
+    for i in $(seq 1 45); do
+        journalctl -u meshcore-mapper --since "$START" -o cat 2>/dev/null | grep 'connected to' >/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+check "listener connected to radio"  "radio_connected"
 if [[ $MAP == yes ]]; then
     check "caddy running"            "systemctl is-active --quiet caddy"
-    check "map page served"          "curl -fsS $RETRY http://127.0.0.1/ | grep -q 'Mesh reach'"
+    check "map page served"          "curl -fsS $RETRY http://127.0.0.1/ | grep 'Mesh reach' >/dev/null"
     check "API through caddy"        "curl -fsS $RETRY http://127.0.0.1/api/map"
     if [[ -f "$VAR/tiles/basemap.pmtiles" ]]; then
-        check "basemap range request" "curl -fsS $RETRY -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-126' http://127.0.0.1/tiles/basemap.pmtiles | grep -q 206"
+        check "basemap range request" "curl -fsS $RETRY -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-126' http://127.0.0.1/tiles/basemap.pmtiles | grep 206 >/dev/null"
     fi
 fi
-[[ -e "$PORT" ]] || printf '   note  radio not present at %s\n' "$PORT"
+if [[ $BLE == no && ! -e "$PORT" ]]; then printf '   note  radio not present at %s\n' "$PORT"; fi
 
 echo
 echo "Logger log:  journalctl -u meshcore-mapper -f"

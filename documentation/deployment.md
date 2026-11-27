@@ -1,6 +1,31 @@
 # Deployment
 
-## Current deployment
+## Main deployment: VM 1500 with ZP69 over Bluetooth (since 2026-11-27)
+
+| | |
+|---|---|
+| Host | `eliteboard`, Proxmox VE 9.2.2 |
+| VM | **VM 1500** `meshcore-mapper`, Debian 13 (cloud image + standard kernel), 1 core, 512 MB, 6 GB on `local-lvm`, starts on boot |
+| VM IP | 10.10.10.8 (DHCP; a reservation in the router would keep it fixed) |
+| **Web map** | **http://10.10.10.8/** |
+| Radio | RAK4631 `ZP69.🐈‍⬛🤖` over **Bluetooth**: `--port ble:<address>`, paired and trusted in BlueZ |
+| Bluetooth adapter | USB dongle Broadcom BCM20702A0 (`0a5c:21e8`) passed through (`usb0`). The host's built-in Intel AX201 Bluetooth hears nothing and is not used. |
+| SSH | `debian@<VM IP>` with the eliteboard SSH key (cloud-init); `sudo` for root |
+| Everything else | as in the table below (same paths, services, backups, Caddy) |
+
+Deployed with:
+```bash
+deploy/deploy.sh --port ble:<ZP69 address> --home <LAT,LON> --tiles-from <tiles dir>
+```
+Building such a VM, the Bluetooth set-up and pairing: [bluetooth.md](bluetooth.md).
+
+The phone app cannot use ZP69 while the logger holds the Bluetooth link (one connection at a
+time). To hand it back temporarily: `sudo systemctl stop meshcore-mapper` on the VM.
+
+## CT 100: the first deployment (kept for testing)
+
+Still running with ZingerC3 on USB, its own database and map at http://10.10.10.133/. Kept
+until the user says to clean it up.
 
 | | |
 |---|---|
@@ -52,6 +77,19 @@ Refreshing the basemap later (inside the container, from the repo copy):
 ```bash
 OUT=/var/lib/meshcore-mapper/tiles bash /root/meshcore-mapper/deploy/fetch-tiles.sh
 ```
+
+## Settings tab (login required)
+
+Visible in the top bar only when logged in (and the default password has been changed); the
+server refuses `/api/settings` and the import otherwise.
+
+- **Radio**: the connected node's name, radio settings and key.
+- **Contacts**: node counts (in the database, heard live, from the contact list, never heard
+  live) and **Import contacts from radio**: reads the radio's contact list (up to 350 nodes) and
+  adds them to the map. Shows progress and a summary (new / updated / unchanged, with location).
+  The radio's list is only read. A contact never overwrites newer information heard live.
+- **Change password** (moved here from the top bar). The forced change at first login still
+  uses the pop-up.
 
 ## Sending messages (login)
 

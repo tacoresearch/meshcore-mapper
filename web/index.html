@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- resizes-content: when the phone keyboard opens, the page shrinks to the space above it,
+       so the message box and dialog buttons stay visible (Chrome on Android). -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>Mesh reach · meshcore-mapper</title>
   <link rel="stylesheet" href="vendor/maplibre-gl.css">
   <link rel="stylesheet" href="app.css">
@@ -17,9 +19,9 @@
     <nav id="views">
       <a href="#map" data-view="map" class="active">Map</a>
       <a href="#chat" data-view="chat">Chat</a>
+      <a href="#settings" data-view="settings" id="nav-settings" hidden>Settings</a>
     </nav>
     <span id="station" class="muted"></span>
-    <button id="auth-change" class="link" hidden>Change password</button>
     <button id="auth-btn" class="btn">Log in</button>
   </header>
 
@@ -63,6 +65,7 @@
 
       <div id="route-card" class="card" hidden></div>
 
+      <button id="legend-toggle" class="btn" type="button" aria-expanded="false" aria-controls="legend">Legend</button>
       <div id="legend" class="card">
         <div><span class="dot" style="background:var(--repeater)"></span>repeater</div>
         <div><span class="dot" style="background:var(--chat)"></span>companion</div>
@@ -76,17 +79,71 @@
     </div>
 
     <aside id="panel">
-      <header>
-        <div id="stats"></div>
+      <header class="panel-head">
+        <input id="node-search" type="search" placeholder="Search nodes by name" autocomplete="off" enterkeyhint="search" aria-label="Search nodes by name">
+        <div class="filters">
+          <select id="f-type" aria-label="Node type">
+            <option value="">All types</option>
+            <option value="repeater">Repeaters</option>
+            <option value="chat">Companions</option>
+            <option value="room">Room servers</option>
+            <option value="sensor">Sensors</option>
+          </select>
+          <select id="f-source" aria-label="Which nodes">
+            <option value="">All nodes</option>
+            <option value="live">Heard live</option>
+            <option value="hour">Heard in the last hour</option>
+            <option value="day">Heard in the last 24 h</option>
+            <option value="contacts">Contact list only</option>
+            <option value="noloc">No location</option>
+          </select>
+          <select id="f-sort" aria-label="Sort">
+            <option value="distance">Farthest</option>
+            <option value="hops">Most hops</option>
+            <option value="recent">Most recent</option>
+            <option value="name">Name</option>
+          </select>
+        </div>
+        <div id="list-summary" class="muted small"></div>
       </header>
-      <nav id="tabs">
-        <button data-tab="far" class="active">Furthest</button>
-        <button data-tab="hops">No location</button>
-      </nav>
-      <div id="tab-far" class="tab"></div>
-      <div id="tab-hops" class="tab" hidden></div>
-      <footer class="muted"><span id="updated"></span> · map data © OpenStreetMap</footer>
+      <div id="node-list" class="tab"></div>
+      <footer class="muted"><span id="stats"></span> · <span id="updated"></span> · map © OpenStreetMap</footer>
     </aside>
+  </main>
+
+  <main id="view-settings" class="view" hidden>
+    <div class="settings">
+      <section class="card">
+        <h2>Radio</h2>
+        <dl id="set-radio"></dl>
+      </section>
+
+      <section class="card">
+        <h2>Contacts</h2>
+        <p class="muted small">The radio keeps its own contact list (up to 350 nodes): names, types,
+          locations and the route it uses to reach each one. Importing adds them to the map
+          straight away instead of waiting for their next advert. A contact never overwrites newer
+          information heard live, and the radio's list is only read, not changed.</p>
+        <dl id="set-nodes"></dl>
+        <p><button id="import-contacts" class="btn primary">Import contacts from radio</button></p>
+        <p id="import-status" class="small"></p>
+      </section>
+
+      <section class="card">
+        <h2>Change password</h2>
+        <form id="set-password">
+          <!-- Not auto-filled: read-only until tapped (browsers and password managers skip
+               read-only fields), autocomplete off, and cleared whenever Settings opens. -->
+          <label>Current password <input name="current" type="password" autocomplete="off" readonly data-no-autofill required></label>
+          <label>New password <input name="new" type="password" autocomplete="new-password" minlength="10" required></label>
+          <label>New password again <input name="confirm" type="password" autocomplete="new-password" minlength="10" required></label>
+          <p class="muted small">At least 10 characters. Changing it logs out every other browser.</p>
+          <p class="error" hidden></p>
+          <p class="ok" hidden></p>
+          <button type="submit" class="btn primary">Save new password</button>
+        </form>
+      </section>
+    </div>
   </main>
 
   <main id="view-chat" class="view" hidden>

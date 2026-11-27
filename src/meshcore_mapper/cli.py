@@ -73,6 +73,14 @@ def main(argv: list[str] | None = None) -> int:
     store = Store(args.db)
     try:
         if args.cmd == "listen":
+            import signal
+
+            # systemd stops the service with SIGTERM. Turn it into a normal exit so the radio
+            # link is closed properly (a Bluetooth link left open keeps the radio "connected").
+            def _stop(signum, frame):
+                raise SystemExit(0)
+
+            signal.signal(signal.SIGTERM, _stop)
             listener.run(args.port, store, args.baud)
         elif args.cmd == "replay":
             with open(args.file, encoding="utf-8") as fh:

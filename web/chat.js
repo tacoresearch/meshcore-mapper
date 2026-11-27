@@ -39,6 +39,12 @@ function parseHash() {
   return m ? { kind: m[1], id: m[2].toLowerCase() } : null;
 }
 
+// Phones show either the list or one conversation; wide screens show both side by side.
+const phone = () => matchMedia('(max-width: 800px)').matches;
+function markThreadOpen() {
+  document.querySelector('#view-chat').classList.toggle('has-thread', !!parseHash());
+}
+
 async function loadList() {
   const d = await (await fetch('api/chats')).json();
   const sel = parseHash();
@@ -75,7 +81,8 @@ async function loadList() {
 
   // Nothing chosen yet: open the busiest channel, else the latest DM.
   // (replaceState does not fire hashchange; the caller loads the thread next.)
-  if (!sel) {
+  // Wide screens open the first conversation; on phones the list itself is the first screen.
+  if (!sel && !phone()) {
     const first = d.channels[0] ? `#chat/ch/${d.channels[0].idx}` : d.dms[0] ? `#chat/dm/${d.dms[0].prefix}` : null;
     if (first) {
       history.replaceState(null, '', first);
@@ -108,7 +115,8 @@ async function loadThread() {
   const t = await res.json();
   thread = t;
   $('#chat-title').innerHTML =
-    (t.kind === 'channel' ? `# ${esc(t.title)}` : esc(t.title)) +
+    `<a href="#chat" class="back only-phone" aria-label="Back to conversations">←</a><span>` +
+    (t.kind === 'channel' ? `# ${esc(t.title)}` : esc(t.title)) + '</span>' +
     `<span class="sub">${t.kind === 'channel' ? 'channel' : 'direct messages'} · ${t.messages.length} message${t.messages.length === 1 ? '' : 's'}</span>`;
 
   let lastDay = '';
@@ -248,6 +256,7 @@ function schedule(ms) {
 }
 
 async function refresh() {
+  markThreadOpen();
   try {
     await loadList();
     await loadThread();

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import struct
 import time
 from typing import Callable, Iterable
@@ -16,7 +17,9 @@ log = logging.getLogger("meshcore_mapper")
 
 MAX_DM_ATTEMPTS = 3
 COMMAND_TIMEOUT = 15.0  # s without a reply before a command is given up on
-MIN_ACK_WAIT = 10.0  # s; the radio's own estimate is often shorter than real round trips
+MIN_ACK_WAIT = 10.0
+ROUTE_MIN_WAIT = 20.0
+LATE_ANSWER_WINDOW = 120.0  # s after a time-out during which a late answer is still recorded  # s to wait for a trace/discovery result (radio's estimate x2, at least this)  # s; the radio's own estimate is often shorter than real round trips
 OUTBOX_POLL = 1.0  # s
 ERR_TEXT = {
     1: "radio does not support this command",
@@ -54,6 +57,13 @@ class Handler:
         self.sending: int | None = None  # outbox id awaiting RESP_SENT / OK / ERR
         self.awaiting_ack: dict[str, tuple[int, float]] = {}  # expected ack hex -> (outbox id, deadline)
         self._last_outbox_poll = 0.0
+        self.job: dict | None = None  # radio job in progress (contact import)
+        self.job_sending: int | None = None  # trace/discover job waiting for RESP_SENT
+        # Sent traces/discoveries waiting for their result push:
+        #   ("trace", tag) or ("discover", key-prefix hex) -> (job id, deadline, extra)
+        self.awaiting_result: dict[tuple, tuple[int, float, dict]] = {}
+        # Timed-out route jobs still accept a late answer for a while: key -> (job id, sent at, until)
+        self.late_ok: dict[tuple, tuple[int, float, float]] = {}
 
     # -------------------------------------------------------------- scheduling
     def request_time(self, epoch: int) -> None:
@@ -95,10 +105,89 @@ class Handler:
         if self.want_sync:
             self.want_sync = False
             return self._begin("sync", P.sync_next_message())
-        if self.outbox_enabled:
+        if self.outbox_enabled:  # i.e. a real radio is attached (not replay/tests)
+            job = self.store.next_job()
+            if job:
+                return self._start_job(job)
             row = self.store.next_outbox()
             if row:
                 self._send_outbox(row)
+
+    # -------------------------------------------------------------- radio jobs
+    def _start_job(self, job) -> None:
+        if job["kind"] in ("trace", "discover"):
+            return self._start_route_job(job)
+        if job["kind"] != "import_contacts":
+            self.store.job_update(job["id"], status="failed", done_at=self.now(), error=f"unknown job {job['kind']}")
+            return self._next()
+        self.job = {"id": job["id"], "expected": None, "contacts": 0, "new": 0, "updated": 0,
+                    "unchanged": 0, "with_location": 0, "errors": 0}
+        self.store.job_update(job["id"], status="running", started_at=self.now())
+        log.info("importing contacts from the radio (job %d)", job["id"])
+        self._begin("contacts", P.get_contacts())
+
+    def _start_route_job(self, job) -> None:
+        args = json.loads(job["args"] or "{}")
+        try:
+            if job["kind"] == "trace":
+                tag = random.getrandbits(32) or 1
+                path = [bytes.fromhex(h) for h in args["path"]]
+                frame = P.send_trace(tag, path)
+                args["tag"] = tag
+            else:
+                frame = P.send_path_discovery(bytes.fromhex(job["target"]))
+        except (ValueError, KeyError, TypeError) as e:
+            self.store.job_update(job["id"], status="failed", done_at=self.now(), error=f"bad request: {e}")
+            return self._next()
+        self.store.job_update(job["id"], status="running", started_at=self.now(), args=json.dumps(args))
+        self.job_sending = job["id"]
+        self._job_args = args
+        log.info("%s for %s (job %d)", job["kind"], job["target"][:12], job["id"])
+        self._begin("route", frame)
+
+    def _late_result(self, key: tuple, result: dict) -> bool:
+        """An answer for a route job that already timed out: record it anyway, marked late."""
+        entry = self.late_ok.pop(key, None)
+        if not entry or self.now() > entry[2]:
+            return False
+        jid, sent_at, _ = entry
+        result["late_s"] = round(self.now() - sent_at, 1)
+        self.store.job_update(jid, status="done", done_at=self.now(), error=None, result=json.dumps(result))
+        log.info("route job %d: late answer after %.1fs: %s", jid, result["late_s"], result)
+        return True
+
+    def _route_sent(self, f: bytes) -> None:
+        """RESP_SENT for a trace/discovery: now wait for the result push."""
+        jid, args = self.job_sending, self._job_args
+        self.job_sending = None
+        timeout_ms = struct.unpack_from("<I", f, 6)[0]
+        job = self.store.db.execute("SELECT kind, target FROM radio_jobs WHERE id = ?", (jid,)).fetchone()
+        wait = max(ROUTE_MIN_WAIT, 2 * timeout_ms / 1000)
+        key = ("trace", args["tag"]) if job["kind"] == "trace" else ("discover", job["target"][:12])
+        self.awaiting_result[key] = (jid, self.now() + wait, args)
+        args["sent_at"] = self.now()
+        self.store.job_update(jid, result=json.dumps({"stage": "sent", "flood": bool(f[1]), "wait_s": round(wait)}))
+
+    def _route_result(self, key: tuple, result: dict, error: str | None = None) -> None:
+        jid, _, _ = self.awaiting_result.pop(key)
+        if error:
+            self.store.job_update(jid, status="failed", done_at=self.now(), error=error)
+        else:
+            self.store.job_update(jid, status="done", done_at=self.now(), result=json.dumps(result))
+        log.info("route job %d: %s", jid, error or result)
+
+    def _finish_job(self, error: str | None = None) -> None:
+        j = self.job
+        self.job = None
+        if j is None:
+            return
+        result = {k: v for k, v in j.items() if k != "id"}
+        if error:
+            self.store.job_update(j["id"], status="failed", done_at=self.now(), error=error, result=json.dumps(result))
+            log.warning("contact import failed: %s (%s)", error, result)
+        else:
+            self.store.job_update(j["id"], status="done", done_at=self.now(), result=json.dumps(result))
+            log.info("contact import done: %s", result)
 
     def tick(self) -> None:
         """Call regularly: time-outs, DM retries, and picking up newly queued messages."""
@@ -107,8 +196,19 @@ class Handler:
             log.warning("radio did not answer %s within %.0fs; moving on", self.busy, COMMAND_TIMEOUT)
             if self.busy == "send" and self.sending:
                 self.store.outbox_update(self.sending, status="failed", done_at=now, error="radio did not answer")
+            if self.busy == "contacts":
+                self._finish_job("radio stopped answering during the contact list")
+            if self.busy == "route" and self.job_sending:
+                self.store.job_update(self.job_sending, status="failed", done_at=now, error="radio did not answer")
+                self.job_sending = None
             self.scan_next = None
             self._done()
+        for key, (jid, deadline, args) in list(self.awaiting_result.items()):
+            if now > deadline:
+                self.late_ok[key] = (jid, args.get("sent_at", now), now + LATE_ANSWER_WINDOW)
+                why = ("no answer: a repeater on the route did not relay it, or is out of range"
+                       if key[0] == "trace" else "no answer from the node (it may be out of range or offline)")
+                self._route_result(key, {}, error=why)
         for ack, (oid, deadline) in list(self.awaiting_ack.items()):
             if now > deadline:
                 del self.awaiting_ack[ack]
@@ -180,6 +280,25 @@ class Handler:
         elif code == P.RESP_CURR_TIME:
             radio = struct.unpack_from("<I", f, 1)[0]
             log.info("radio clock is %+.0f s from this machine", radio - self.now())
+        elif code == P.RESP_CONTACTS_START and self.busy == "contacts":
+            self.job["expected"] = struct.unpack_from("<I", f, 1)[0]
+            self.busy_since = self.now()
+        elif code == P.RESP_CONTACT and self.busy == "contacts":
+            self.busy_since = self.now()  # a long list is fine as long as frames keep coming
+            try:
+                c = P.parse_contact(f)
+            except ValueError as e:
+                self.job["errors"] += 1
+                log.warning("bad contact frame: %s", e)
+            else:
+                outcome = self.store.import_contact(c, self.now())
+                self.job["contacts"] += 1
+                self.job[outcome] += 1
+                if c.lat is not None:
+                    self.job["with_location"] += 1
+        elif code == P.RESP_END_OF_CONTACTS and self.busy == "contacts":
+            self._finish_job()
+            self._done()
         elif code == P.RESP_CHANNEL_INFO and self.busy == "scan":
             ch = P.parse_channel_info(f)
             self.store.set_channel(ch.idx, ch.name, ch.hash, ch.configured)
@@ -189,6 +308,32 @@ class Handler:
                 self.send(P.get_channel(self.scan_next))
             else:
                 self._scan_done()
+        elif code == P.RESP_SENT and self.busy == "route":
+            self._route_sent(f)
+            self._done()
+        elif code == P.PUSH_TRACE_DATA:
+            t = P.parse_trace_data(f)
+            res = {"path": [h.hex() for h in t.path], "snrs": t.snrs, "final_snr": t.final_snr}
+            if ("trace", t.tag) in self.awaiting_result:
+                self._route_result(("trace", t.tag), res)
+            else:
+                self._late_result(("trace", t.tag), res)
+        elif code == P.PUSH_PATH_DISCOVERY_RESPONSE:
+            d = P.parse_path_discovery(f)
+            key = ("discover", d.prefix.hex())
+            if key in self.awaiting_result or key in self.late_ok:
+                out_hex = None if d.out_path is None else ",".join(h.hex() for h in d.out_path)
+                in_hex = None if d.in_path is None else ",".join(h.hex() for h in d.in_path)
+                if out_hex is not None:  # the radio now has (and uses) this route to the node
+                    with self.store.db:
+                        self.store.db.execute(
+                            "UPDATE nodes SET contact_path = ?, contact_synced_at = ?, from_contacts = 1"
+                            " WHERE pubkey LIKE ?", (out_hex, self.now(), d.prefix.hex() + "%"))
+                res = {"out_path": out_hex, "in_path": in_hex}
+                if key in self.awaiting_result:
+                    self._route_result(key, res)
+                else:
+                    self._late_result(key, res)
         elif code == P.RESP_SENT and self.busy == "send":
             ack = f[2:6].hex()
             timeout_ms = struct.unpack_from("<I", f, 6)[0]
@@ -221,6 +366,13 @@ class Handler:
                 self._done()
             elif self.busy == "scan":
                 self._scan_done()  # e.g. firmware with fewer slots than reported
+            elif self.busy == "contacts":
+                self._finish_job(f"radio refused the contact list: {err}")
+                self._done()
+            elif self.busy == "route" and self.job_sending:
+                self.store.job_update(self.job_sending, status="failed", done_at=self.now(), error=err)
+                self.job_sending = None
+                self._done()
             elif self.busy == "time":
                 log.info("radio refused clock set: %s", err)
                 self._done()
@@ -265,7 +417,7 @@ def run(port: str, store: Store, baud: int = 115200, retry_seconds: float = 5.0)
         link = None
         try:
             log.info("opening %s", port)
-            link = P.SerialLink(port, baud)
+            link = P.open_link(port, baud)
             handler = Handler(store, send=link.send)
             link.send(P.app_start())
             link.send(P.get_device_time())  # logs how far off the radio clock was

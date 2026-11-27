@@ -110,16 +110,42 @@ def node_routes(store: Store, pubkey: str) -> dict | None:
                 "last_heard": r["last_heard"],
             }
         )
+    for r in routes:
+        r["source"] = "advert"
+    # The route the radio itself uses to reach this node (from its contact list).
+    cpath = contact_route(node["contact_path"]) if node["from_contacts"] else None
+    if cpath is not None and cpath not in {r["path"] for r in routes}:
+        routes.append({
+            "path": cpath,
+            "hops": [res.hop(h) for h in (cpath.split(",") if cpath else [])],
+            "heard": 0,
+            "best_snr": None,
+            "first_heard": None,
+            "last_heard": node["contact_synced_at"],
+            "source": "contacts",
+        })
     n = dict(node)
     if home and n["lat"] is not None:
         d = distance_km(home[0], home[1], n["lat"], n["lon"])
         n["miles"] = round(d / KM_PER_MILE, 1)
         n["dir"] = compass(bearing_deg(home[0], home[1], n["lat"], n["lon"]))
+    # What the route button will do, and the last result for this node.
+    n["route_action"] = ("trace" if n["node_type"] == "repeater" and best_route(store, node) is not None
+                         else "discover")
     return {
         "node": n,
         "home": {"lat": home[0], "lon": home[1]} if home else None,
         "routes": routes,
+        "route_job": route_job_view(store, latest_route_job(store, pubkey)),
     }
+
+
+def contact_route(contact_path: str | None) -> str | None:
+    """A contact's stored route (radio side first) as an origin-first path like advert paths.
+    None = no known route. Direction checked against real data: see the 2026-11-27 log."""
+    if contact_path is None:
+        return None
+    return ",".join(reversed(contact_path.split(","))) if contact_path else ""
 
 
 def map_data(store: Store) -> dict:
@@ -139,18 +165,29 @@ def map_data(store: Store) -> dict:
 
     nodes, unlocated = [], []
     for r in store.db.execute("SELECT * FROM nodes WHERE pubkey != ? ORDER BY last_heard DESC", (self_key,)):
-        path = best.get(r["pubkey"], "")
+        path = best.get(r["pubkey"])
+        source = "advert"
+        min_hops = r["min_hops"]
+        if path is None:
+            # Never heard live: fall back to the route in the radio's contact list, if any.
+            source = "contacts" if r["from_contacts"] else "advert"
+            path = contact_route(r["contact_path"])
+            if path is not None and min_hops is None:
+                min_hops = len(path.split(",")) if path else 0
+            path = path or ""
         hops = path.split(",") if path else []
         item = {
             "pubkey": r["pubkey"],
             "name": r["name"] or r["pubkey"][:12],
             "type": r["node_type"] or "?",
-            "min_hops": r["min_hops"],
+            "min_hops": min_hops,
             "receptions": r["receptions"],
             "last_heard": r["last_heard"],
             "first_heard": r["first_heard"],
             "route": [res.name(h) for h in hops],
             "path": path,
+            "source": source,  # 'advert' = heard live; 'contacts' = only from the radio's contact list
+            "route_known": source == "advert" or r["contact_path"] is not None,
         }
         if r["lat"] is None:
             unlocated.append(item)
@@ -300,8 +337,11 @@ def chat_thread(store: Store, channel: int | None = None, dm: str | None = None,
             sender, text = _split_channel_text(r["text"])
         else:
             sender, text = title, r["text"]
+        hops = r["hops"]
+        if hops is not None and hops >= 0:
+            hops &= 0x3F  # rows stored before 2026-11-27 kept the raw byte (e.g. 69 = 5 hops)
         out.append({"received_at": r["received_at"], "sender_ts": r["sender_ts"], "sender": sender,
-                    "text": text, "snr": r["snr"], "hops": r["hops"], "mine": False})
+                    "text": text, "snr": r["snr"], "hops": hops, "mine": False})
 
     # Messages sent from this page, with their delivery status.
     if channel is not None:
@@ -367,6 +407,111 @@ def queue_send(store: Store, body: dict, client: str) -> dict:
         raise SendError(f"Limit of {SEND_MAX_PER_HOUR} messages per hour reached.", 429)
     oid = store.queue_message(kind, text, channel_idx=channel, dest=dest, client=client)
     return {"id": oid, "status": "queued"}
+
+
+ROUTE_JOB_MIN_INTERVAL = 10  # s between traces/discoveries (each one transmits on the mesh)
+ROUTE_JOB_MAX_PER_HOUR = 30
+
+
+def best_route(store: Store, node) -> str | None:
+    """Origin-first route to a node: fewest-hop advert reception, else the radio's stored route.
+    None = no route known."""
+    r = store.db.execute(
+        "SELECT path FROM receptions WHERE pubkey = ? ORDER BY hops, snr DESC LIMIT 1", (node["pubkey"],)
+    ).fetchone()
+    if r:
+        return r["path"]
+    return contact_route(node["contact_path"]) if node["from_contacts"] else None
+
+
+def plan_route_job(store: Store, key: str) -> tuple[str, dict]:
+    """Decide what the route button does for this node: ('trace', {path}) for a repeater with a
+    known route, otherwise ('discover', {})."""
+    node = store.db.execute("SELECT * FROM nodes WHERE pubkey = ?", (key,)).fetchone()
+    if not node:
+        raise SendError("Unknown node.", 404)
+    route = best_route(store, node)
+    if node["node_type"] != "repeater" or route is None:
+        return "discover", {}
+    hops = route.split(",") if route else []          # origin (the repeater) side first
+    size = len(hops[0]) // 2 if hops else 4           # direct: 4 bytes of its key, to be unique
+    if any(len(h) != size * 2 for h in hops):
+        raise SendError("The known route mixes repeater-ID sizes; use Find route first.")
+    out = list(reversed(hops))                         # from us outward
+    target = key[: size * 2]
+    # One way only: go out, through the target, and back, so the result returns to us.
+    return "trace", {"path": out + [target] + list(reversed(out)), "route": route}
+
+
+def queue_route_job(store: Store, key: str, client: str) -> dict:
+    now = time.time()
+    last = store.db.execute(
+        "SELECT MAX(created_at) FROM radio_jobs WHERE kind IN ('trace', 'discover')").fetchone()[0]
+    if last and now - last < ROUTE_JOB_MIN_INTERVAL:
+        raise SendError(f"One route check every {ROUTE_JOB_MIN_INTERVAL} s (shared airtime).", 429)
+    hour = store.db.execute(
+        "SELECT COUNT(*) FROM radio_jobs WHERE kind IN ('trace', 'discover') AND created_at > ?",
+        (now - 3600,)).fetchone()[0]
+    if hour >= ROUTE_JOB_MAX_PER_HOUR:
+        raise SendError(f"Limit of {ROUTE_JOB_MAX_PER_HOUR} route checks per hour reached.", 429)
+    kind, args = plan_route_job(store, key)
+    jid = store.queue_job(kind, client, target=key, args=args)
+    return {"id": jid, "kind": kind}
+
+
+def route_job_view(store: Store, job) -> dict | None:
+    """A trace/discovery job with hop names filled in, for the route card."""
+    if job is None:
+        return None
+    res = Resolver(store)
+    out = {k: job[k] for k in ("id", "kind", "status", "created_at", "done_at", "error")}
+    result = json.loads(job["result"]) if job["result"] else {}
+    out["stage"] = result.get("stage")
+    out["late_s"] = result.get("late_s")  # answered after the wait had timed out
+    if job["status"] == "done" and job["kind"] == "trace":
+        node = store.db.execute("SELECT name FROM nodes WHERE pubkey = ?", (job["target"],)).fetchone()
+        target_hex = (json.loads(job["args"] or "{}").get("path") or [""])[len(result["path"]) // 2]
+        names = ["you"] + [
+            (node["name"] if node and h == target_hex else res.name(h)) for h in result["path"]] + ["you"]
+        snrs = result["snrs"] + [result["final_snr"]]
+        out["legs"] = [{"from": names[i], "to": names[i + 1], "snr": snrs[i]} for i in range(len(snrs))]
+    elif job["status"] == "done" and job["kind"] == "discover":
+        for k in ("out_path", "in_path"):
+            p = result.get(k)
+            out[k] = None if p is None else [res.name(h) for h in (p.split(",") if p else [])]
+    return out
+
+
+def latest_route_job(store: Store, key: str):
+    return store.db.execute(
+        "SELECT * FROM radio_jobs WHERE kind IN ('trace', 'discover') AND target = ? ORDER BY id DESC LIMIT 1",
+        (key,)).fetchone()
+
+
+def settings_data(store: Store) -> dict:
+    """What the Settings tab shows (login required)."""
+    q = lambda sql, *a: store.db.execute(sql, a).fetchone()[0]  # noqa: E731
+    job = store.db.execute(
+        "SELECT * FROM radio_jobs WHERE kind = 'import_contacts' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    last = None
+    if job:
+        last = {k: job[k] for k in ("id", "status", "created_at", "started_at", "done_at", "error")}
+        last["result"] = json.loads(job["result"]) if job["result"] else None
+    return {
+        "radio": {
+            "name": store.get_meta("self_name"),
+            "pubkey": store.get_meta("self_pubkey"),
+            "settings": store.get_meta("radio"),
+        },
+        "nodes": {
+            "total": q("SELECT COUNT(*) FROM nodes"),
+            "heard_live": q("SELECT COUNT(*) FROM nodes WHERE receptions > 0"),
+            "from_contacts": q("SELECT COUNT(*) FROM nodes WHERE from_contacts = 1"),
+            "contacts_only": q("SELECT COUNT(*) FROM nodes WHERE from_contacts = 1 AND receptions = 0"),
+        },
+        "last_import": last,
+    }
 
 
 class SendError(Exception):
@@ -488,13 +633,25 @@ def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
                         auth.change_password(store, token, cur, new)
                         log.info("password changed from %s", self._client())
                         return self._json({"ok": True})
-                    if path == "/api/send":
+                    if path in ("/api/send", "/api/radio/import-contacts", "/api/radio/trace"):
                         s = auth.session(store, token)
                         if not s:
-                            return self._json({"error": "Log in to send."}, HTTPStatus.UNAUTHORIZED)
+                            return self._json({"error": "Log in first."}, HTTPStatus.UNAUTHORIZED)
                         if s["must_change"]:
                             return self._json({"error": "Change the default password first."}, HTTPStatus.FORBIDDEN)
-                        return self._json(queue_send(store, body, self._client()))
+                        if path == "/api/send":
+                            return self._json(queue_send(store, body, self._client()))
+                        if path == "/api/radio/trace":
+                            key = body.get("key")
+                            if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+                                return self._json({"error": "key must be a 64-char hex public key"},
+                                                  HTTPStatus.BAD_REQUEST)
+                            r = queue_route_job(store, key, self._client())
+                            log.info("%s requested for %s by %s (job %d)", r["kind"], key[:12], self._client(), r["id"])
+                            return self._json(r)
+                        jid = store.queue_job("import_contacts", self._client())
+                        log.info("contact import requested by %s (job %d)", self._client(), jid)
+                        return self._json({"id": jid, "status": "queued"})
                     return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 finally:
                     store.close()
@@ -514,6 +671,32 @@ def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
                         s = auth.session(store, self._token())
                         # Deliberately does not reveal whether the default password is still set.
                         return self._json({"logged_in": bool(s), "must_change": bool(s and s["must_change"])})
+                    finally:
+                        store.close()
+                if path == "/api/radio/job":
+                    store = Store(db_path)
+                    try:
+                        s = auth.session(store, self._token())
+                        if not s or s["must_change"]:
+                            return self._json({"error": "Log in first."}, HTTPStatus.UNAUTHORIZED)
+                        jid = parse_qs(url.query).get("id", [""])[0]
+                        if not jid.isdigit():
+                            return self._json({"error": "id required"}, HTTPStatus.BAD_REQUEST)
+                        job = store.db.execute("SELECT * FROM radio_jobs WHERE id = ?", (int(jid),)).fetchone()
+                        if not job or job["kind"] not in ("trace", "discover"):
+                            return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                        return self._json(route_job_view(store, job))
+                    finally:
+                        store.close()
+                if path == "/api/settings":
+                    store = Store(db_path)
+                    try:
+                        s = auth.session(store, self._token())
+                        if not s:
+                            return self._json({"error": "Log in first."}, HTTPStatus.UNAUTHORIZED)
+                        if s["must_change"]:
+                            return self._json({"error": "Change the default password first."}, HTTPStatus.FORBIDDEN)
+                        return self._json(settings_data(store))
                     finally:
                         store.close()
                 if path == "/api/node":

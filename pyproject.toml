@@ -12,6 +12,7 @@ dependencies = ["pyserial>=3.5"]
 
 [project.optional-dependencies]
 test = ["pytest"]
+ble = ["bleak>=1.0"]  # radios connected over Bluetooth (--port ble:AA:BB:CC:DD:EE:FF)
 
 [project.scripts]
 meshcore-mapper = "meshcore_mapper.cli:main"

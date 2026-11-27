@@ -28,7 +28,11 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
 
-body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+/* 100dvh = the *visible* height. On phones 100vh also counts the strip behind the browser's
+   toolbar, which hid the bottom of every view (chat box, Save button) out of reach. */
+body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; height: var(--app-h, 100dvh); overflow: hidden; }
+/* --app-h is set from window.visualViewport by app.js: the area actually visible above the
+   phone keyboard. Firefox on Android does not shrink the page for the keyboard by itself. */
 
 #topbar { flex: none; display: flex; align-items: center; gap: 16px; padding: 0 14px; height: 44px; border-bottom: 1px solid var(--border); }
 #topbar b { font-size: 16px; }
@@ -68,10 +72,13 @@ a.conv.active { background: var(--hover); border-left-color: var(--accent); }
 .conv.locked { opacity: .75; }
 .count { font-size: 10.5px; padding: 0 6px; border-radius: 9px; background: var(--border); color: var(--fg); margin-left: 4px; font-weight: 500; }
 
-#chat-thread { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+/* min-height: 0 lets the conversation shrink when the keyboard takes half the screen; without it
+   the message list kept its full height and pushed the message box below the page (seen on a
+   phone: page 404 px tall, message box at 438-546 px). */
+#chat-thread { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 #chat-title { flex: none; padding: 10px 16px; border-bottom: 1px solid var(--border); font-size: 15px; }
 #chat-title .sub { font-size: 12px; color: var(--muted); margin-left: 6px; }
-#chat-messages { flex: 1; overflow: auto; padding: 8px 16px 16px; }
+#chat-messages { flex: 1; min-height: 0; overflow: auto; padding: 8px 16px 16px; }
 #chat-thread > footer { flex: none; padding: 6px 16px; border-top: 1px solid var(--border); }
 .day { text-align: center; font-size: 11px; color: var(--muted); margin: 14px 0 6px; }
 /* Text-message layout: bubbles shrink to their text; others on the left, ours on the right. */
@@ -98,13 +105,32 @@ a.conv.active { background: var(--hover); border-left-color: var(--accent); }
 .limit.over { color: #dc2626; font-weight: 600; }
 .send-error { color: #dc2626; }
 
+/* settings view */
+#view-settings { overflow: auto; }
+.settings { width: min(720px, 100%); margin: 0 auto; padding: 16px; display: grid; gap: 14px; align-content: start; }
+.settings .card { padding: 14px 16px; }
+.settings h2 { margin: 0 0 8px; font-size: 15px; }
+.settings dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 8px 0; font-size: 13px; }
+.settings dt { color: var(--muted); }
+.settings dd { margin: 0; word-break: break-word; }
+.settings label { display: block; margin: 8px 0 0; font-size: 13px; }
+.settings input { display: block; width: min(320px, 100%); margin-top: 4px; font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); }
+.settings .error, .error-text { color: #dc2626; }
+.settings .ok { color: var(--chat); }
+
+/* show/hide password */
+.pw-wrap { position: relative; display: block; margin-top: 4px; }
+.settings .pw-wrap { width: min(320px, 100%); }
+.pw-wrap input { width: 100% !important; margin-top: 0 !important; padding-right: 44px !important; }
+.pw-eye { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); width: 40px; height: 36px;
+  display: flex; align-items: center; justify-content: center; border: 0; background: none; color: var(--muted); cursor: pointer; border-radius: 6px; }
+.pw-eye:hover, .pw-eye[aria-pressed="true"] { color: var(--fg); }
+
 /* buttons, dialogs */
 .btn { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--hover); color: var(--fg); cursor: pointer; text-decoration: none; display: inline-block; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn:disabled { opacity: .5; cursor: default; }
 button.link { font: inherit; border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; }
-#topbar #auth-change { font-size: 12px; }
-#topbar #station + #auth-change, #topbar #station + #auth-btn { margin-left: 0; }
 dialog { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--fg); padding: 18px 20px; width: min(380px, 92vw); }
 dialog::backdrop { background: rgba(0, 0, 0, .45); }
 dialog h2 { margin: 0 0 6px; font-size: 16px; }
@@ -143,6 +169,10 @@ code { font-size: 12px; }
 #route-card[hidden] { display: none; }
 #route-card .card-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
 #route-card .close { font: inherit; font-size: 18px; line-height: 1; border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; }
+#route-card .card-btns { display: flex; gap: 4px; align-items: center; flex: none; }
+#route-card .more { font: inherit; font-size: 16px; line-height: 1; padding: 2px 8px 6px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--fg); cursor: pointer; }
+#route-card .more[aria-expanded="true"] { background: var(--hover); border-color: var(--accent); }
+#route-card:not(.expanded) { padding-top: 8px; padding-bottom: 8px; }
 .small { font-size: 11.5px; }
 .route-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 2px; }
 .route-tabs button { font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: none; color: var(--muted); cursor: pointer; }
@@ -162,7 +192,6 @@ ol.hops b { font-weight: 600; word-break: break-word; }
 }
 
 #panel header { padding: 12px 14px 6px; }
-#stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .stat { border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
 .stat b { display: block; font-size: 16px; }
 .stat span { font-size: 11px; color: var(--muted); }
@@ -191,3 +220,91 @@ tr.row:hover, tr.row.selected { background: var(--hover); }
 .maplibregl-popup-content { background: var(--card); color: var(--fg); font: 500 13px/1.35 system-ui, sans-serif; }
 .maplibregl-popup-tip { border-top-color: var(--card) !important; }
 .popup-sub { opacity: .75; font-weight: 400; }
+
+/* ================================================================ phones
+ * Checked on a real phone (1440x3168, Chrome) on 2026-11-27. Everything here only applies to
+ * narrow screens; the desktop layout is unchanged.
+ */
+.only-phone { display: none; }
+#legend-toggle { display: none; }
+
+@media (max-width: 800px) {
+  .only-phone { display: revert; }
+
+  /* Dialogs: pinned near the top, so the keyboard (bottom half) never covers the buttons. */
+  dialog { margin: 12px auto auto; max-height: calc(100dvh - 24px); overflow: auto; }
+
+  /* Map gets more room; the list below scrolls on its own. */
+  #map-wrap { height: 62dvh; }
+
+  /* Legend: a small button that opens it, instead of a card over half the map. */
+  #legend-toggle { display: block; position: absolute; left: 8px; bottom: 30px; z-index: 6; }
+  /* A route card is open: it takes the bottom of the map, so the legend steps aside. */
+  #route-card:not([hidden]) ~ #legend-toggle, #route-card:not([hidden]) ~ #legend { display: none !important; }
+  #legend { display: none; bottom: 70px; left: 8px; right: 8px; }
+  #legend.open { display: grid; }
+
+  /* Route card: a sheet along the bottom of the map, clear of the zoom buttons (top right). */
+  #route-card { top: auto; bottom: 8px; left: 8px; right: 8px; width: auto; max-height: 55%; }
+
+  /* Node lists: no "heard" column; route text wraps under the name. */
+  #tab-far th:nth-child(4), #tab-far td:nth-child(4),
+  #tab-hops th:nth-child(3), #tab-hops td:nth-child(3) { display: none; }
+  #panel table { table-layout: fixed; }
+  #tab-far th:nth-child(1), #tab-far td:nth-child(1) { width: auto; }
+  #tab-far th:nth-child(2), #tab-far td:nth-child(2) { width: 84px; }
+  #tab-far th:nth-child(3), #tab-far td:nth-child(3) { width: 48px; }
+  #tab-hops th:nth-child(2), #tab-hops td:nth-child(2) { width: 52px; }
+
+  .maplibregl-ctrl-scale { font-size: 10px; }
+
+  /* Chat: the conversation list and one conversation are separate screens. */
+  #view-chat.has-thread #chat-list { display: none; }
+  #view-chat:not(.has-thread) #chat-thread { display: none; }
+  #chat-list { max-height: none; flex: 1; border-bottom: 0; }
+  #chat-title { display: flex; align-items: center; gap: 10px; padding: 8px 12px; }
+  #chat-title .back { font-size: 22px; line-height: 1; text-decoration: none; color: var(--fg); padding: 2px 8px 2px 0; }
+  #chat-messages { padding: 6px 10px 10px; }
+  .bubble { max-width: 85%; }
+  #compose textarea { font-size: 16px; } /* 16px+ stops phones zooming in when the box is tapped */
+}
+
+@media (max-width: 600px) {
+  /* Top bar: everything on one line. */
+  #topbar { gap: 6px; padding: 0 8px; height: auto; min-height: 48px; }
+  #topbar > b { display: none; }
+  #views { gap: 2px; }
+  #views a { padding: 6px 10px; font-size: 14px; }
+  #auth-btn { margin-left: auto; white-space: nowrap; padding: 5px 10px; }
+}
+
+/* trace / find route (route card) */
+.route-job { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+.route-job .btn { margin-bottom: 4px; }
+ol.legs { list-style: none; margin: 4px 0; padding: 0; font-size: 12.5px; }
+ol.legs li { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; border-bottom: 1px dashed var(--border); }
+.snr { font-variant-numeric: tabular-nums; }
+.snr.good { color: var(--chat); }
+.snr.ok { color: #eab308; }
+.snr.weak { color: #dc2626; }
+
+/* node browser (panel under/next to the map) */
+.panel-head { padding: 8px 10px 6px; display: grid; gap: 6px; border-bottom: 1px solid var(--border); }
+#node-search { font: inherit; font-size: 16px; width: 100%; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); }
+.filters { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+.filters select { font: inherit; font-size: 13px; width: 100%; min-width: 0; padding: 5px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); }
+#list-summary { padding: 0 2px; }
+#node-list { overflow: auto; flex: 1; min-height: 0; }
+.node-row { display: grid; gap: 1px; width: 100%; text-align: left; padding: 7px 12px; border: 0; border-bottom: 1px solid var(--border); background: none; color: inherit; font: inherit; cursor: pointer; }
+.node-row:hover, .node-row.selected { background: var(--hover); }
+.node-row.selected { box-shadow: inset 3px 0 0 var(--accent); }
+.nr-main { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.nr-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nr-meta { font-size: 12px; color: var(--muted); }
+.node-row .route { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#panel > footer { font-size: 11px; }
+
+@media (max-width: 800px) {
+  /* Searching on a phone: the results get the space above the keyboard. */
+  #view-map.searching #map-wrap { display: none; }
+}

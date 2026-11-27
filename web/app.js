@@ -5,7 +5,8 @@
 import * as ml from './vendor/maplibre-gl.mjs';
 import { layoutRoute } from './route-layout.js';
 import { hideChat, onChatHashChange, showChat } from './chat.js';
-import { initAuth } from './auth.js';
+import { fullyLoggedIn, initAuth, onAuthChange, post } from './auth.js';
+import { hideSettings, initSettings, showSettings } from './settings.js';
 
 // MapLibre v6 loads its worker relative to its own bundle unless told otherwise. Must be
 // set before the first Map is constructed (taco-analyzer hit this as net::ERR_FAILED).
@@ -38,13 +39,18 @@ function typeBadge(t) {
 }
 
 function routeText(n) {
-  return n.route.length ? `${esc(n.name)} → ${n.route.map(esc).join(' → ')} → you` : 'heard directly';
+  if (n.source === 'contacts' && !n.route_known) return "from the radio's contact list (route unknown)";
+  const route = n.route.length ? `${esc(n.name)} → ${n.route.map(esc).join(' → ')} → you` : 'direct';
+  return n.source === 'contacts' ? `${route} <i>(contact list)</i>` : n.route.length ? route : 'heard directly';
 }
 
 const fc = (features) => ({ type: 'FeatureCollection', features });
 
 let map, popup, data = null;
 let selected = null; // { key, detail, routeIdx }
+// The route card opens small (name and one summary line); "…" shows the route, the trace
+// button and the rest. Stays open across refreshes of the same node; a new node starts small.
+let cardExpanded = false;
 
 // ------------------------------------------------------------------ overview layers
 
@@ -149,7 +155,7 @@ function renderRouteCard() {
     .map(
       (r, i) =>
         `<button data-route="${i}" class="${i === selected.routeIdx ? 'active' : ''}" title="heard ${r.heard}x, last ${ago(r.last_heard)}">` +
-        `${r.hops.length === 0 ? 'direct' : `${r.hops.length} hop${r.hops.length === 1 ? '' : 's'}`} · ${r.heard}x</button>`,
+        `${r.hops.length === 0 ? 'direct' : `${r.hops.length} hop${r.hops.length === 1 ? '' : 's'}`} · ${r.source === 'contacts' ? 'contact list' : `${r.heard}x`}</button>`,
     )
     .join('');
   let body = '';
@@ -165,21 +171,87 @@ function renderRouteCard() {
         )
         .join('') +
       `</ol>` +
-      `<p class="muted small">Heard ${route.heard}x over this route · best SNR ${route.best_snr ?? '-'} · last ${ago(route.last_heard)}</p>`;
+      (route.source === 'contacts'
+        ? `<p class="muted small">The route the radio uses to reach this node, from its contact list (synced ${ago(route.last_heard)}). Not yet heard live.</p>`
+        : `<p class="muted small">Heard ${route.heard}x over this route · best SNR ${route.best_snr ?? '-'} · last ${ago(route.last_heard)}</p>`);
   } else {
     body = `<p class="muted">No advert receptions recorded for this node.</p>`;
   }
+  const hopsText = route ? (route.hops.length === 0 ? 'direct' : `${route.hops.length} hop${route.hops.length === 1 ? '' : 's'}`) : '? hops';
+  const heardText = node.receptions === 0 && node.from_contacts ? 'contact list, not heard live yet' : `heard ${ago(node.last_heard)}`;
+  card.classList.toggle('expanded', cardExpanded);
   card.innerHTML =
     `<div class="card-head"><div><b>${esc(node.name || node.pubkey.slice(0, 12))}</b>${typeBadge(node.node_type)}` +
-    `<div class="muted small">${where} · first heard ${ago(node.first_heard)}</div></div>` +
-    `<button class="close" title="close">×</button></div>` +
-    (routes.length > 1 ? `<div class="route-tabs">${tabs}</div>` : '') +
-    body +
-    // Companion (chat) nodes can receive direct messages; repeaters and rooms need logins of their own.
-    (node.node_type === 'chat'
-      ? `<p><a class="btn" href="#chat/dm/${esc(node.pubkey.slice(0, 12))}">Message ${esc(node.name || 'this node')}</a></p>`
+    `<div class="muted small">${where} · ${hopsText} · ${heardText}</div></div>` +
+    `<div class="card-btns"><button class="more" title="${cardExpanded ? 'Less' : 'More: route, trace'}" aria-expanded="${cardExpanded}">…</button>` +
+    `<button class="close" title="close">×</button></div></div>` +
+    (cardExpanded
+      ? `<div class="muted small">${
+          node.receptions === 0 && node.from_contacts ? `last advert ${ago(node.last_heard)}` : `first heard ${ago(node.first_heard)}`
+        }</div>` +
+        (routes.length > 1 ? `<div class="route-tabs">${tabs}</div>` : '') +
+        body +
+        // Companion (chat) nodes can receive direct messages; repeaters and rooms need logins of their own.
+        (node.node_type === 'chat'
+          ? `<p><a class="btn" href="#chat/dm/${esc(node.pubkey.slice(0, 12))}">Message ${esc(node.name || 'this node')}</a></p>`
+          : '') +
+        routeJobHtml(selected.detail)
       : '');
   card.hidden = false;
+}
+
+// ------------------------------------------------------------------ trace / find route
+
+const snrClass = (snr) => (snr >= 5 ? 'good' : snr >= -5 ? 'ok' : 'weak');
+
+function routeJobHtml(detail) {
+  if (!fullyLoggedIn()) return '';
+  const action = detail.node.route_action; // 'trace' (repeater, route known) or 'discover'
+  const j = detail.route_job;
+  const busy = j && (j.status === 'queued' || j.status === 'running');
+  const label = busy ? (action === 'trace' ? 'Tracing…' : 'Finding route…') : action === 'trace' ? 'Trace route' : 'Find route';
+  const help = action === 'trace'
+    ? 'Sends a probe along the known route and back; each repeater reports how well it heard the previous one.'
+    : 'Asks the node for its route (flooded request). After that, repeaters can be traced.';
+  let result = '';
+  if (j && busy) {
+    result = `<p class="small muted">⏳ ${j.stage === 'sent' ? 'Sent, waiting for the answer…' : 'Waiting for the radio…'}</p>`;
+  } else if (j && j.status === 'failed') {
+    result = `<p class="small error-text">✗ ${esc(j.kind === 'trace' ? 'Trace' : 'Route search')} failed: ${esc(j.error)}</p>`;
+  } else if (j && j.status === 'done' && j.legs) {
+    result =
+      `<p class="small muted">Trace ${ago(j.done_at)}: signal per link (SNR, dB)</p><ol class="legs">` +
+      j.legs.map((l) => `<li><span>${esc(l.from)} → ${esc(l.to)}</span><b class="snr ${snrClass(l.snr)}">${l.snr}</b></li>`).join('') +
+      '</ol>';
+  } else if (j && j.status === 'done' && j.kind === 'discover') {
+    const r = j.out_path;
+    result = r == null
+      ? `<p class="small muted">Route search ${ago(j.done_at)}: the node answered, but no route was returned.</p>`
+      : `<p class="small">✓ Route found ${ago(j.done_at)}: ${r.length ? `you → ${r.map(esc).join(' → ')} → ${esc(detail.node.name || 'node')}` : 'direct, no repeaters'}</p>`;
+  }
+  if (j && j.status === 'done' && j.late_s) result += `<p class="small muted">The answer came late, after ${j.late_s} s.</p>`;
+  return `<div class="route-job"><button class="btn primary" data-route-job title="${help}" ${busy ? 'disabled' : ''}>${label}</button>${result}</div>`;
+}
+
+let routeJobTimer = null;
+async function startRouteJob() {
+  if (!selected) return;
+  const key = selected.key;
+  try {
+    await post('api/radio/trace', { key });
+  } catch (e) {
+    selected.detail.route_job = { status: 'failed', kind: selected.detail.node.route_action, error: e.message };
+    return renderRouteCard();
+  }
+  pollRouteJob(key);
+}
+
+async function pollRouteJob(key) {
+  clearTimeout(routeJobTimer);
+  if (!selected || selected.key !== key) return;
+  await select(key, { fly: false, keepRoute: true }); // refreshes routes and the job state
+  const j = selected?.detail.route_job;
+  if (j && (j.status === 'queued' || j.status === 'running')) routeJobTimer = setTimeout(() => pollRouteJob(key), 1500);
 }
 
 function fitStops(stops) {
@@ -190,13 +262,14 @@ function fitStops(stops) {
   map.fitBounds(b, { padding: { top: 60, bottom: 60, left: 60, right: 60 }, maxZoom: 13 });
 }
 
-async function select(key, { fly = true, keepRoute = false } = {}) {
+async function select(key, { fly = true, keepRoute = false, center = false } = {}) {
   if (!key) return;
   try {
     const res = await fetch(`api/node?key=${encodeURIComponent(key)}`);
     if (!res.ok) throw new Error(`api/node returned ${res.status}`);
     const detail = await res.json();
     const routeIdx = keepRoute && selected?.key === key ? Math.min(selected.routeIdx, detail.routes.length - 1) : 0;
+    if (selected?.key !== key) cardExpanded = false;
     selected = { key, detail, routeIdx: Math.max(0, routeIdx) };
   } catch (e) {
     console.error('select failed', e);
@@ -205,7 +278,8 @@ async function select(key, { fly = true, keepRoute = false } = {}) {
   const stops = drawRoute();
   renderRouteCard();
   highlightRows();
-  if (fly) fitStops(stops);
+  if (center) centerOn(selected.detail.node);
+  else if (fly) fitStops(stops);
 }
 
 function clearSelection() {
@@ -216,43 +290,77 @@ function clearSelection() {
 }
 
 function highlightRows() {
-  document.querySelectorAll('tr.row').forEach((tr) => tr.classList.toggle('selected', tr.dataset.key === selected?.key));
+  document.querySelectorAll('.row[data-key]').forEach((r) => r.classList.toggle('selected', r.dataset.key === selected?.key));
 }
 
 // ------------------------------------------------------------------ side panel
 
+// The node browser under the map: search, filters, sort, list. The inputs keep their state
+// across the 60 s refresh; only the list is re-rendered.
+const filters = { q: '', type: '', source: '', sort: 'distance' };
+const SORTS = {
+  distance: (a, b) => (b.miles ?? -1) - (a.miles ?? -1),
+  hops: (a, b) => (b.min_hops ?? -1) - (a.min_hops ?? -1),
+  recent: (a, b) => (b.receptions ? b.last_heard : 0) - (a.receptions ? a.last_heard : 0) || (b.last_heard ?? 0) - (a.last_heard ?? 0),
+  name: (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+};
+const heardWithin = (n, s) => n.receptions > 0 && Date.now() / 1000 - n.last_heard <= s;
+
+function filteredNodes(d) {
+  const q = filters.q.trim().toLowerCase();
+  return [...d.nodes, ...d.unlocated]
+    .filter((n) => !q || n.name.toLowerCase().includes(q))
+    .filter((n) => !filters.type || n.type === filters.type)
+    .filter((n) =>
+      filters.source === 'live' ? n.receptions > 0
+        : filters.source === 'hour' ? heardWithin(n, 3600)
+        : filters.source === 'day' ? heardWithin(n, 86400)
+        : filters.source === 'contacts' ? n.receptions === 0 && n.source === 'contacts'
+        : filters.source === 'noloc' ? n.lat == null
+        : true)
+    .sort(SORTS[filters.sort] || SORTS.distance);
+}
+
+function renderList() {
+  if (!data) return;
+  const list = filteredNodes(data);
+  const total = data.nodes.length + data.unlocated.length;
+  $('#list-summary').textContent = list.length === total ? `${total} nodes` : `${list.length} of ${total} nodes`;
+  const scroll = $('#node-list').scrollTop;
+  $('#node-list').innerHTML = list.length
+    ? list
+        .map(
+          (n) => `<button class="row node-row" data-key="${esc(n.pubkey)}">
+            <span class="nr-main"><span class="nr-name">${esc(n.name)}</span>${typeBadge(n.type)}</span>
+            <span class="nr-meta">${n.miles != null ? `${n.miles} mi ${esc(n.dir ?? '')}` : 'no location'} · ${
+              n.min_hops != null ? `${n.min_hops} hop${n.min_hops === 1 ? '' : 's'}` : '? hops'} · ${
+              n.receptions ? `heard ${ago(n.last_heard)}` : 'contact list'}</span>
+            <span class="route">${routeText(n)}</span></button>`,
+        )
+        .join('')
+    : `<p class="empty">No nodes match.</p>`;
+  $('#node-list').scrollTop = scroll;
+  highlightRows();
+}
+
 function renderPanel(d) {
   $('#station').textContent = d.self?.name ? `${d.self.name} · ${d.self.radio || ''}` : '';
   const st = d.stats;
-  $('#stats').innerHTML = [['nodes', st.nodes], ['with location', st.located], ['packets', st.packets]]
-    .map(([k, v]) => `<div class="stat"><b>${esc(v)}</b><span>${esc(k)}</span></div>`)
-    .join('');
-
-  const far = [...d.nodes].sort((a, b) => (b.miles ?? 0) - (a.miles ?? 0));
-  $('#tab-far').innerHTML = far.length
-    ? `<table><thead><tr><th>node</th><th class="num">mi</th><th class="num">hops</th><th class="num">heard</th></tr></thead><tbody>${far
-        .map(
-          (n) => `<tr class="row" data-key="${esc(n.pubkey)}">
-            <td>${esc(n.name)}${typeBadge(n.type)}<div class="route">${routeText(n)}</div></td>
-            <td class="num">${n.miles ?? '-'} ${esc(n.dir ?? '')}</td>
-            <td class="num">${n.min_hops ?? '-'}</td>
-            <td class="num">${ago(n.last_heard)}</td></tr>`,
-        )
-        .join('')}</tbody></table>`
-    : `<p class="empty">No nodes with a shared location heard yet. Adverts appear here as they arrive.</p>`;
-
-  const hops = [...d.unlocated].sort((a, b) => (b.min_hops ?? 0) - (a.min_hops ?? 0));
-  $('#tab-hops').innerHTML = hops.length
-    ? `<table><thead><tr><th>node</th><th class="num">hops</th><th class="num">heard</th></tr></thead><tbody>${hops
-        .map(
-          (n) => `<tr class="row" data-key="${esc(n.pubkey)}"><td>${esc(n.name)}${typeBadge(n.type)}<div class="route">${routeText(n)}</div></td>
-            <td class="num">${n.min_hops ?? '-'}</td><td class="num">${ago(n.last_heard)}</td></tr>`,
-        )
-        .join('')}</tbody></table>`
-    : `<p class="empty">Every node heard so far shares a location.</p>`;
-
-  highlightRows();
+  const live = [...d.nodes, ...d.unlocated].filter((n) => n.receptions > 0).length;
+  $('#stats').textContent = `${st.nodes} nodes · ${live} heard live · ${st.packets} packets`;
+  renderList();
   $('#updated').textContent = `updated ${new Date(d.generated_at * 1000).toLocaleTimeString()}`;
+}
+
+// Centre the map on one node, zoomed in. On phones the route card sits at the bottom of the map,
+// so the node is centred in the space above it.
+function centerOn(n) {
+  if (!n || n.lat == null) return;
+  map.resize(); // the map may just have come back from being hidden during a search
+  const phone = matchMedia('(max-width: 800px)').matches;
+  const card = $('#route-card');
+  const below = phone && !card.hidden ? card.offsetHeight + 16 : 0; // keep it clear of the card
+  map.flyTo({ center: [n.lon, n.lat], zoom: Math.max(map.getZoom(), 12), padding: { top: 0, bottom: below, left: 0, right: 0 }, duration: 800 });
 }
 
 async function refresh(first) {
@@ -400,9 +508,11 @@ function init() {
     });
 
     popup = new ml.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
+    // Touch screens have no hover: a popup opened by a tap never closed. A tap selects instead.
+    const canHover = matchMedia('(hover: hover)').matches;
     map.on('mouseenter', 'nodes', (e) => {
       const f = e.features?.[0];
-      if (!f) return;
+      if (!f || !canHover) return;
       map.getCanvas().style.cursor = 'pointer';
       const n = data.nodes.find((x) => x.pubkey === f.properties.pubkey);
       if (!n) return;
@@ -410,7 +520,9 @@ function init() {
         .setLngLat(f.geometry.coordinates)
         .setHTML(
           `<div>${esc(n.name)}${typeBadge(n.type)}</div>` +
-            `<div class="popup-sub">${n.miles ?? '?'} mi ${esc(n.dir ?? '')} · ${n.min_hops ?? '?'} hops · heard ${esc(n.receptions)}x · ${ago(n.last_heard)}</div>` +
+            `<div class="popup-sub">${n.miles ?? '?'} mi ${esc(n.dir ?? '')} · ${n.min_hops ?? '?'} hops · ${
+              n.receptions ? `heard ${esc(n.receptions)}x · ${ago(n.last_heard)}` : `contact list · last advert ${ago(n.last_heard)}`
+            }</div>` +
             `<div class="popup-sub">click to show its route</div>`,
         )
         .addTo(map);
@@ -434,13 +546,24 @@ function init() {
 
 // ------------------------------------------------------------------ events
 
+$('#legend-toggle').addEventListener('click', () => {
+  const open = $('#legend').classList.toggle('open');
+  $('#legend-toggle').setAttribute('aria-expanded', String(open));
+  $('#legend-toggle').textContent = open ? 'Close legend' : 'Legend';
+});
+
 $('#panel').addEventListener('click', (e) => {
-  const tr = e.target.closest('tr.row');
-  if (tr) select(tr.dataset.key);
+  const row = e.target.closest('.row[data-key]');
+  if (row) select(row.dataset.key, { center: true }); // centre and zoom the map on it
 });
 
 $('#route-card').addEventListener('click', (e) => {
   if (e.target.closest('.close')) return clearSelection();
+  if (e.target.closest('.more')) {
+    cardExpanded = !cardExpanded;
+    return renderRouteCard();
+  }
+  if (e.target.closest('[data-route-job]')) return startRouteJob();
   const b = e.target.closest('[data-route]');
   if (b && selected) {
     selected.routeIdx = Number(b.dataset.route);
@@ -453,11 +576,26 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && currentView === 'map') clearSelection();
 });
 
-document.querySelectorAll('#tabs button').forEach((b) =>
-  b.addEventListener('click', () => {
-    document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('active', x === b));
-    for (const t of ['far', 'hops']) $(`#tab-${t}`).hidden = t !== b.dataset.tab;
-  }),
+$('#node-search').addEventListener('input', (e) => { filters.q = e.target.value; renderList(); });
+$('#f-type').addEventListener('change', (e) => { filters.type = e.target.value; renderList(); });
+$('#f-source').addEventListener('change', (e) => { filters.source = e.target.value; renderList(); });
+$('#f-sort').addEventListener('change', (e) => { filters.sort = e.target.value; renderList(); });
+// Keyboard "search" key on phones: close the keyboard so the list is visible.
+$('#node-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+
+// Phones: while typing a search, the keyboard takes half the screen and the map the rest, so the
+// results were out of sight. The map steps aside while the search box has focus. It comes back
+// 200 ms after focus leaves: on touch, blur fires before the tap's click, and an instant layout
+// change would move the list under the finger.
+$('#node-search').addEventListener('focus', () => {
+  if (matchMedia('(max-width: 800px)').matches) $('#view-map').classList.add('searching');
+});
+$('#node-search').addEventListener('blur', () =>
+  setTimeout(() => {
+    if (!$('#view-map').classList.contains('searching')) return;
+    $('#view-map').classList.remove('searching');
+    map?.resize();
+  }, 200),
 );
 
 // ------------------------------------------------------------------ Map / Chat views
@@ -465,31 +603,74 @@ document.querySelectorAll('#tabs button').forEach((b) =>
 let currentView = null;
 
 function applyView() {
-  const view = location.hash.startsWith('#chat') ? 'chat' : 'map';
+  const h = location.hash;
+  const view = h.startsWith('#chat') ? 'chat' : h.startsWith('#settings') ? 'settings' : 'map';
   if (view === currentView) {
     if (view === 'chat') onChatHashChange();
     return;
   }
   currentView = view;
-  $('#view-map').hidden = view !== 'map';
-  $('#view-chat').hidden = view !== 'chat';
+  for (const v of ['map', 'chat', 'settings']) $(`#view-${v}`).hidden = v !== view;
   document.querySelectorAll('#views a').forEach((a) => a.classList.toggle('active', a.dataset.view === view));
-  if (view === 'chat') {
-    showChat();
-  } else {
-    hideChat();
-    // The map was laid out while hidden (zero size); let it measure again.
-    map?.resize();
-  }
+  if (view === 'chat') showChat();
+  else hideChat();
+  if (view === 'settings') showSettings();
+  else hideSettings();
+  // The map was laid out while hidden (zero size); let it measure again.
+  if (view === 'map') map?.resize();
 }
+
+// Settings exist only while logged in: leaving the session (logout, expiry) leaves the view.
+onAuthChange(() => {
+  if (currentView === 'settings' && !fullyLoggedIn()) location.hash = '#map';
+  if (selected) renderRouteCard(); // show or hide the trace button
+});
 
 // Clicking "Chat" while already in a conversation keeps that conversation.
 document.querySelector('#views a[data-view="chat"]').addEventListener('click', (e) => {
   if (currentView === 'chat') e.preventDefault();
 });
 
+// Fit the page to the area visible above the phone keyboard (works in Firefox, which ignores
+// the viewport meta's interactive-widget, and in Chrome). Without it the chat box and the end of
+// the conversation sat behind the keyboard and the browser toolbar.
+function fitToVisibleArea() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const box = document.querySelector('#chat-messages');
+  const atBottom = box && box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  document.documentElement.style.setProperty('--app-h', `${Math.round(vv.height)}px`);
+  if (vv.offsetTop) window.scrollTo(0, 0); // keep the top bar in place
+  if (atBottom) box.scrollTop = box.scrollHeight; // keep the newest message in view while typing
+}
+window.visualViewport?.addEventListener('resize', fitToVisibleArea);
+window.visualViewport?.addEventListener('scroll', fitToVisibleArea);
+fitToVisibleArea();
+
+// Diagnostics for phone layouts: open the page with ?debug=1 to see what the browser reports.
+if (new URLSearchParams(location.search).has('debug')) {
+  const d = document.createElement('div');
+  d.style.cssText = 'position:fixed;top:0;left:0;z-index:99999;background:#000c;color:#0f0;font:12px monospace;padding:4px 6px;pointer-events:none;white-space:pre';
+  document.body.appendChild(d);
+  let events = 0;
+  const show = (why) => {
+    const vv = window.visualViewport;
+    const box = document.querySelector('#compose')?.getBoundingClientRect();
+    d.textContent =
+      `${navigator.userAgent.match(/(Firefox|Chrome)\/[\d.]+/)?.[0] || '?'}  ev:${events} ${why}\n` +
+      `inner ${innerWidth}x${innerHeight}  client ${document.documentElement.clientHeight}\n` +
+      `vv ${vv ? `${Math.round(vv.width)}x${Math.round(vv.height)} top ${Math.round(vv.offsetTop)} scale ${vv.scale}` : 'none'}\n` +
+      `body ${Math.round(document.body.getBoundingClientRect().height)}  --app-h ${getComputedStyle(document.documentElement).getPropertyValue('--app-h') || '-'}\n` +
+      `compose ${box ? `${Math.round(box.top)}-${Math.round(box.bottom)}` : '-'}  scrollY ${Math.round(scrollY)}`;
+  };
+  window.visualViewport?.addEventListener('resize', () => { events++; show('vv-resize'); });
+  window.addEventListener('resize', () => { events++; show('win-resize'); });
+  setInterval(() => show(''), 500);
+}
+
 window.addEventListener('hashchange', applyView);
 initAuth();
+initSettings();
 applyView();
 
 try {

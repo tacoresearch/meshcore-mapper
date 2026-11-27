@@ -120,7 +120,31 @@ CREATE TABLE IF NOT EXISTS outbox (
     client        TEXT
 );
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
+
+-- Requests from the web page for the listener to run against the radio (e.g. read contacts).
+CREATE TABLE IF NOT EXISTS radio_jobs (
+    id          INTEGER PRIMARY KEY,
+    kind        TEXT NOT NULL,          -- 'import_contacts'
+    status      TEXT NOT NULL DEFAULT 'queued',  -- queued -> running -> done | failed
+    created_at  REAL NOT NULL,
+    started_at  REAL,
+    done_at     REAL,
+    result      TEXT,                   -- JSON summary
+    error       TEXT,
+    client      TEXT
+);
 """
+
+# Columns added after v1 (added to existing databases by Store._migrate).
+JOB_COLUMNS = {
+    "target": "TEXT",  # node public key a trace/discovery is for
+    "args": "TEXT",    # JSON details (e.g. the exact trace path)
+}
+NODE_COLUMNS = {
+    "from_contacts": "INTEGER NOT NULL DEFAULT 0",  # 1 = in the radio's contact list at last import
+    "contact_path": "TEXT",                         # radio's route to the node (radio side first); '' = direct
+    "contact_synced_at": "REAL",
+}
 
 GROUP_PAYLOADS = ("grp_txt", "grp_data")
 
@@ -159,6 +183,19 @@ class Store:
                     if p.payload:
                         self.db.execute("UPDATE packets SET channel_hash = ? WHERE id = ?", (p.payload[:1].hex(), pid))
         self.db.execute("CREATE INDEX IF NOT EXISTS packets_channel_hash ON packets(channel_hash)")
+        for table, columns in (("nodes", NODE_COLUMNS), ("radio_jobs", JOB_COLUMNS)):
+            self._add_columns(table, columns)
+
+    def _add_columns(self, table: str, columns: dict) -> None:
+        have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+        for col, decl in columns.items():
+            if col not in have:
+                try:
+                    with self.db:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):  # listener and web may migrate at once
+                        raise
 
     def close(self) -> None:
         self.db.close()
@@ -279,6 +316,71 @@ class Store:
             else:
                 self.db.execute("DELETE FROM channels WHERE idx = ?", (idx,))
 
+    # radio contact list ---------------------------------------------------
+    def import_contact(self, c, now: float | None = None) -> str:
+        """Store one contact from the radio. Returns 'new', 'updated' or 'unchanged'.
+
+        Never overwrites name/type/location with older information: a contact only wins if its
+        advert timestamp is newer than the newest advert we heard live.
+        """
+        now = now or time.time()
+        key = c.pubkey.hex()
+        ts = c.last_advert
+        plausible = 1_600_000_000 < ts < now + 3600  # node clocks can be wrong
+        seen = ts if plausible else now
+        path = c.out_path_hex
+        row = self.db.execute("SELECT last_advert_ts FROM nodes WHERE pubkey = ?", (key,)).fetchone()
+        with self.db:
+            if row is None:
+                self.db.execute(
+                    "INSERT INTO nodes(pubkey, name, node_type, lat, lon, first_heard, last_heard, last_advert_ts,"
+                    " receptions, from_contacts, contact_path, contact_synced_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
+                    (key, c.name or None, c.node_type, c.lat, c.lon, seen, seen, ts, path, now),
+                )
+                return "new"
+            newer = ts > (row["last_advert_ts"] or 0)
+            self.db.execute(
+                """UPDATE nodes SET from_contacts = 1, contact_path = :path, contact_synced_at = :now,
+                       name      = CASE WHEN :newer AND :name IS NOT NULL THEN :name ELSE name END,
+                       node_type = CASE WHEN :newer THEN :type ELSE node_type END,
+                       lat       = CASE WHEN :newer AND :lat IS NOT NULL THEN :lat ELSE lat END,
+                       lon       = CASE WHEN :newer AND :lat IS NOT NULL THEN :lon ELSE lon END,
+                       last_advert_ts = CASE WHEN :newer THEN :ts ELSE last_advert_ts END,
+                       last_heard = CASE WHEN :plausible THEN MAX(last_heard, :ts) ELSE last_heard END
+                   WHERE pubkey = :key""",
+                {"path": path, "now": now, "newer": int(newer), "name": c.name or None, "type": c.node_type,
+                 "lat": c.lat, "lon": c.lon, "ts": ts, "plausible": int(plausible), "key": key},
+            )
+        return "updated" if newer else "unchanged"
+
+    def queue_job(self, kind: str, client: str | None = None, target: str | None = None,
+                  args: dict | None = None) -> int:
+        """Queue a radio job, or return the id of one of the same kind (and target) that is
+        already waiting or running."""
+        row = self.db.execute(
+            "SELECT id FROM radio_jobs WHERE kind = ? AND COALESCE(target, '') = ? AND status IN ('queued', 'running')"
+            " ORDER BY id LIMIT 1", (kind, target or "")
+        ).fetchone()
+        if row:
+            return row["id"]
+        import json
+
+        with self.db:
+            cur = self.db.execute(
+                "INSERT INTO radio_jobs(kind, created_at, client, target, args) VALUES (?, ?, ?, ?, ?)",
+                (kind, time.time(), client, target, json.dumps(args) if args else None),
+            )
+        return cur.lastrowid
+
+    def next_job(self):
+        return self.db.execute("SELECT * FROM radio_jobs WHERE status = 'queued' ORDER BY id LIMIT 1").fetchone()
+
+    def job_update(self, jid: int, **fields) -> None:
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self.db:
+            self.db.execute(f"UPDATE radio_jobs SET {cols} WHERE id = ?", (*fields.values(), jid))
+
     # outbox ---------------------------------------------------------------
     def queue_message(self, kind: str, text: str, channel_idx: int | None = None, dest: str | None = None,
                       client: str | None = None) -> int:
@@ -306,6 +408,11 @@ class Store:
             cur = self.db.execute(
                 "UPDATE outbox SET status = 'failed', done_at = ?, error = 'logger restarted while sending'"
                 " WHERE status = 'sending'",
+                (time.time(),),
+            )
+            self.db.execute(
+                "UPDATE radio_jobs SET status = 'failed', done_at = ?, error = 'logger restarted while running'"
+                " WHERE status = 'running'",
                 (time.time(),),
             )
         return cur.rowcount

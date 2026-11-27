@@ -153,3 +153,17 @@ def test_chat_api(tmp_path):
                 assert e.code == 400, bad
     finally:
         srv.shutdown()
+
+
+def test_message_hops_decode_hash_size(tmp_path):
+    # Real case from the phone (2026-11-27): path-length byte 0x45 = 2-byte IDs, 5 hops (shown as "69 hops").
+    msg = P.parse_message(bytes([P.RESP_CHANNEL_MSG_V3, 0xE0, 0, 0, 0, 0x45, 0]) + struct.pack("<I", 1) + b"A: hi")
+    assert msg.hops == 5
+    assert P.parse_message(bytes([P.RESP_CHANNEL_MSG_V3, 0, 0, 0, 0, 0xFF, 0]) + struct.pack("<I", 1) + b"x").hops == -1
+    assert P.path_hops(0x03) == 3 and P.path_hops(0x43) == 3
+    # rows stored with the raw byte before the fix are decoded when read
+    store = Store(tmp_path / "t.db")
+    store.set_channel(0, "Public", "11", True)
+    store.db.execute("INSERT INTO messages(received_at, kind, channel_idx, sender_ts, hops, text) VALUES (1, 'channel', 0, 1, 69, 'X: old')")
+    store.db.commit()
+    assert web.chat_thread(store, channel=0)["messages"][0]["hops"] == 5

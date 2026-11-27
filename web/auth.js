@@ -28,16 +28,12 @@ export async function post(path, body) {
   return data;
 }
 
+export const fullyLoggedIn = () => state.logged_in && !state.must_change;
+
 function render() {
-  const btn = $('#auth-btn');
-  const chg = $('#auth-change');
-  if (state.logged_in && !state.must_change) {
-    btn.textContent = 'Log out';
-    chg.hidden = false;
-  } else {
-    btn.textContent = 'Log in';
-    chg.hidden = true;
-  }
+  // Settings (including changing the password) exist only for a logged-in user.
+  $('#auth-btn').textContent = fullyLoggedIn() ? 'Log out' : 'Log in';
+  $('#nav-settings').hidden = !fullyLoggedIn();
   listeners.forEach((fn) => fn(state));
 }
 
@@ -95,9 +91,51 @@ async function logout() {
   await refreshAuth();
 }
 
+// ------------------------------------------------------------------ show/hide password
+
+const EYE =
+  '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+const EYE_OFF =
+  '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M1 12s4-7 11-7c2.2 0 4.1.7 5.7 1.7M23 12s-4 7-11 7c-2.2 0-4.1-.7-5.7-1.7"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-width="2" d="M3 3l18 18"/></svg>';
+
+/** Give each *new* password input an eye button that shows/hides what was typed.
+ *  Not on current-password fields (login, "Current password"): a password manager fills those,
+ *  and an eye there would reveal the stored password to anyone looking at the screen. */
+export function addPasswordToggles(root = document) {
+  root.querySelectorAll('input[type=password][autocomplete="new-password"]:not([data-pw-toggle])').forEach((input) => {
+    input.dataset.pwToggle = '1';
+    // While visible, stop the phone keyboard from "correcting" the password.
+    input.setAttribute('autocapitalize', 'off');
+    input.setAttribute('autocorrect', 'off');
+    input.spellcheck = false;
+    const wrap = document.createElement('span');
+    wrap.className = 'pw-wrap';
+    input.replaceWith(wrap);
+    wrap.appendChild(input);
+    const btn = document.createElement('button');
+    btn.type = 'button'; // never submits the form
+    btn.className = 'pw-eye';
+    const set = (shown) => {
+      input.type = shown ? 'text' : 'password';
+      btn.innerHTML = shown ? EYE_OFF : EYE;
+      btn.setAttribute('aria-label', shown ? 'Hide password' : 'Show password');
+      btn.setAttribute('aria-pressed', String(shown));
+      btn.title = shown ? 'Hide password' : 'Show password';
+    };
+    set(false);
+    btn.addEventListener('click', () => {
+      set(input.type === 'password');
+      input.focus();
+    });
+    wrap.appendChild(btn);
+    // Hide again whenever the form is reset (after a save, or when a dialog reopens).
+    input.form?.addEventListener('reset', () => set(false));
+  });
+}
+
 export function initAuth() {
+  addPasswordToggles();
   $('#auth-btn').addEventListener('click', () => (state.logged_in && !state.must_change ? logout() : openLoginDialog()));
-  $('#auth-change').addEventListener('click', () => openPasswordDialog({ forced: false }));
 
   const loginForm = $('#dlg-login form');
   loginForm.addEventListener('submit', async (e) => {
