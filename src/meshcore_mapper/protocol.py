@@ -24,6 +24,7 @@ CMD_GET_BATTERY = 0x14
 CMD_DEVICE_QUERY = 0x16
 CMD_GET_CHANNEL = 0x1F
 CMD_SEND_TRACE_PATH = 0x24
+CMD_SEND_TELEMETRY_REQ = 0x27
 CMD_SEND_PATH_DISCOVERY_REQ = 0x34
 
 # Responses
@@ -38,7 +39,7 @@ RESP_CONTACT_MSG = 0x07
 RESP_CHANNEL_MSG = 0x08
 RESP_CURR_TIME = 0x09  # [0x09][epoch u32]
 RESP_NO_MORE_MESSAGES = 0x0A
-RESP_BATTERY = 0x0C
+RESP_BATTERY = 0x0C  # [0x0C][battery mV u16][storage used KB u32][storage total KB u32]
 RESP_DEVICE_INFO = 0x0D  # [0x0D][firmware][max_contacts/2][max_channels]...
 RESP_CONTACT_MSG_V3 = 0x10
 RESP_CHANNEL_MSG_V3 = 0x11
@@ -52,6 +53,7 @@ PUSH_MSG_WAITING = 0x83
 PUSH_RX_LOG = 0x88
 PUSH_TRACE_DATA = 0x89
 PUSH_NEW_ADVERT = 0x8A
+PUSH_TELEMETRY_RESPONSE = 0x8B  # [0x8B][0][key prefix 6][CayenneLPP]
 PUSH_PATH_DISCOVERY_RESPONSE = 0x8D
 
 TXT_TYPE_SIGNED = 2
@@ -94,6 +96,124 @@ class FrameReader:
 
 def app_start(app_name: str = "meshcore-mapper") -> bytes:
     return encode_frame(bytes([CMD_APP_START, 0x03]) + bytes(6) + app_name.encode())
+
+
+def send_self_advert(flood: bool) -> bytes:
+    """Announce this node. Zero hop: only radios in direct range hear it. Flood: every repeater
+    passes it on, so the whole mesh hears it (more airtime). Reply: RESP_OK."""
+    return encode_frame(bytes([CMD_SEND_SELF_ADVERT, 1 if flood else 0]))
+
+
+def get_battery() -> bytes:
+    """Battery voltage and storage use. Reply: RESP_BATTERY."""
+    return encode_frame(bytes([CMD_GET_BATTERY]))
+
+
+def request_self_telemetry() -> bytes:
+    """This radio's own sensors: battery voltage and chip temperature on channel 1, then any
+    attached sensors (MeshCore v1.18 companion_radio: CMD_SEND_TELEMETRY_REQ with 3 reserved
+    bytes and no key). Reply: PUSH_TELEMETRY_RESPONSE."""
+    return encode_frame(bytes([CMD_SEND_TELEMETRY_REQ, 0, 0, 0]))
+
+
+def request_telemetry(pubkey: bytes) -> bytes:
+    """Ask another node for its telemetry (v1.18: 0x27, 3 reserved bytes, full 32-byte key).
+    The node must be in this radio's contact list (else RESP_ERR 2). Reply: RESP_SENT
+    [flood][tag 4][timeout ms u32], later PUSH_TELEMETRY_RESPONSE tagged with its key prefix,
+    but only if that node allows it: companions answer when their owner allows telemetry
+    requests; repeaters and room servers only to a logged-in client."""
+    if len(pubkey) != 32:
+        raise ValueError("telemetry request needs the full 32-byte public key")
+    return encode_frame(bytes([CMD_SEND_TELEMETRY_REQ, 0, 0, 0]) + pubkey)
+
+
+@dataclass
+class Battery:
+    millivolts: int
+    storage_used_kb: int | None
+    storage_total_kb: int | None
+
+
+def parse_battery(f: bytes) -> Battery:
+    mv = struct.unpack_from("<H", f, 1)[0]
+    if len(f) >= 11:
+        used, total = struct.unpack_from("<II", f, 3)
+        return Battery(mv, used, total)
+    return Battery(mv, None, None)  # older firmware: voltage only
+
+
+# CayenneLPP types (ElectronicCats CayenneLPP 1.6.1, the version MeshCore v1.18 builds with):
+# type -> (metric name, unit, data bytes, divisor, signed)
+LPP_TYPES = {
+    0: ("digital_input", "", 1, 1, False),
+    1: ("digital_output", "", 1, 1, False),
+    2: ("analog_input", "", 2, 100, True),
+    3: ("analog_output", "", 2, 100, True),
+    100: ("generic", "", 4, 1, False),
+    101: ("luminosity", "lux", 2, 1, False),
+    102: ("presence", "", 1, 1, False),
+    103: ("temperature", "°C", 2, 10, True),
+    104: ("humidity", "%", 1, 2, False),
+    113: ("accelerometer", "G", 6, 1000, True),
+    115: ("pressure", "hPa", 2, 10, False),
+    116: ("voltage", "V", 2, 100, True),   # signed in the library code, despite its header comment
+    117: ("current", "A", 2, 1000, True),
+    118: ("frequency", "Hz", 4, 1, False),
+    120: ("percentage", "%", 1, 1, False),
+    121: ("altitude", "m", 2, 1, True),
+    125: ("concentration", "ppm", 2, 1, False),
+    128: ("power", "W", 2, 1, False),
+    130: ("distance", "m", 4, 1000, False),
+    131: ("energy", "kWh", 4, 1000, False),
+    132: ("direction", "°", 2, 1, False),
+    133: ("unixtime", "", 4, 1, False),
+    134: ("gyrometer", "°/s", 6, 100, True),
+    135: ("colour", "", 3, 1, False),
+    136: ("gps", "", 9, 1, True),
+    142: ("switch", "", 1, 1, False),
+}
+
+
+@dataclass
+class Reading:
+    channel: int
+    metric: str
+    unit: str
+    value: float
+
+
+@dataclass
+class Telemetry:
+    prefix: bytes  # first 6 bytes of the reporting node's key
+    readings: list[Reading]
+
+
+def parse_telemetry(f: bytes) -> Telemetry:
+    """PUSH_TELEMETRY_RESPONSE. Multi-axis values (accelerometer, gyrometer) are split into
+    _x/_y/_z. GPS entries are skipped on purpose: the logger never stores a position this way.
+    Stops at an unknown type, since its size is unknown."""
+    prefix, data = f[2:8], f[8:]
+    out, i = [], 0
+    while i + 2 <= len(data):
+        ch, typ = data[i], data[i + 1]
+        spec = LPP_TYPES.get(typ)
+        if spec is None:
+            break
+        name, unit, size, div, signed = spec
+        raw = data[i + 2:i + 2 + size]
+        if len(raw) < size:
+            break
+        i += 2 + size
+        if name in ("gps", "colour"):
+            continue
+        if size == 6:  # three 2-byte axes
+            for axis, k in zip("xyz", range(0, 6, 2)):
+                v = int.from_bytes(raw[k:k + 2], "big", signed=signed) / div
+                out.append(Reading(ch, f"{name}_{axis}", unit, v))
+            continue
+        v = int.from_bytes(raw, "big", signed=signed) / div
+        out.append(Reading(ch, name, unit, v))
+    return Telemetry(prefix, out)
 
 
 def device_query() -> bytes:

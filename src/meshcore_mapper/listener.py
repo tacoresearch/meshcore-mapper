@@ -21,6 +21,13 @@ MIN_ACK_WAIT = 10.0
 ROUTE_MIN_WAIT = 20.0
 LATE_ANSWER_WINDOW = 120.0  # s after a time-out during which a late answer is still recorded  # s to wait for a trace/discovery result (radio's estimate x2, at least this)  # s; the radio's own estimate is often shorter than real round trips
 OUTBOX_POLL = 1.0  # s
+# Own sensors (battery, temperature, ...): read over the existing link, no radio airtime.
+TELEMETRY_INTERVAL = 600.0  # s
+TELEMETRY_FIRST_DELAY = 60.0  # s after the listener starts
+# Jobs whose answer arrives later as a push. The firmware tracks one pending request of some
+# kinds at a time, so only one of these is in flight at once.
+AWAITED_KINDS = ("trace", "discover", "telemetry_remote")
+WATCH_CHECK = 60.0  # s between checks for logged nodes that are due a request
 ERR_TEXT = {
     1: "radio does not support this command",
     2: "recipient is not in the radio's contact list",
@@ -49,6 +56,12 @@ class Handler:
 
         self.busy: str | None = None  # 'time' | 'scan' | 'sync' | 'send'
         self.busy_since = 0.0
+        self.advert_job: int | None = None
+        self.want_telemetry = False
+        self.next_telemetry = self.now() + TELEMETRY_FIRST_DELAY  # first reading after start-up work
+        self.telemetry_job: int | None = None  # "Read now" from the page
+        self.telemetry_at: float | None = None  # when the current reading started
+        self._last_watch_check = 0.0
         self.want_time: int | None = None
         self.want_scan = 0
         self.want_sync = False
@@ -105,9 +118,13 @@ class Handler:
         if self.want_sync:
             self.want_sync = False
             return self._begin("sync", P.sync_next_message())
+        if self.want_telemetry:
+            self.want_telemetry = False
+            self.telemetry_at = self.now()
+            return self._begin("telemetry", P.request_self_telemetry())
         if self.outbox_enabled:  # i.e. a real radio is attached (not replay/tests)
             job = self.store.next_job()
-            if job:
+            if job and not (job["kind"] in AWAITED_KINDS and self.awaiting_result):
                 return self._start_job(job)
             row = self.store.next_outbox()
             if row:
@@ -115,8 +132,20 @@ class Handler:
 
     # -------------------------------------------------------------- radio jobs
     def _start_job(self, job) -> None:
-        if job["kind"] in ("trace", "discover"):
+        if job["kind"] in AWAITED_KINDS:
             return self._start_route_job(job)
+        if job["kind"] == "telemetry":
+            self.telemetry_job = job["id"]
+            self.store.job_update(job["id"], status="running", started_at=self.now())
+            self.next_telemetry = self.now() + TELEMETRY_INTERVAL
+            self.telemetry_at = self.now()
+            return self._begin("telemetry", P.request_self_telemetry())
+        if job["kind"] == "advert":
+            flood = bool(json.loads(job["args"] or "{}").get("flood"))
+            self.advert_job = job["id"]
+            self.store.job_update(job["id"], status="running", started_at=self.now())
+            log.info("sending %s advert (job %d)", "flood" if flood else "zero-hop", job["id"])
+            return self._begin("advert", P.send_self_advert(flood))
         if job["kind"] != "import_contacts":
             self.store.job_update(job["id"], status="failed", done_at=self.now(), error=f"unknown job {job['kind']}")
             return self._next()
@@ -134,6 +163,8 @@ class Handler:
                 path = [bytes.fromhex(h) for h in args["path"]]
                 frame = P.send_trace(tag, path)
                 args["tag"] = tag
+            elif job["kind"] == "telemetry_remote":
+                frame = P.request_telemetry(bytes.fromhex(job["target"]))
             else:
                 frame = P.send_path_discovery(bytes.fromhex(job["target"]))
         except (ValueError, KeyError, TypeError) as e:
@@ -163,7 +194,9 @@ class Handler:
         timeout_ms = struct.unpack_from("<I", f, 6)[0]
         job = self.store.db.execute("SELECT kind, target FROM radio_jobs WHERE id = ?", (jid,)).fetchone()
         wait = max(ROUTE_MIN_WAIT, 2 * timeout_ms / 1000)
-        key = ("trace", args["tag"]) if job["kind"] == "trace" else ("discover", job["target"][:12])
+        key = (("trace", args["tag"]) if job["kind"] == "trace"
+               else ("telem", job["target"][:12]) if job["kind"] == "telemetry_remote"
+               else ("discover", job["target"][:12]))
         self.awaiting_result[key] = (jid, self.now() + wait, args)
         args["sent_at"] = self.now()
         self.store.job_update(jid, result=json.dumps({"stage": "sent", "flood": bool(f[1]), "wait_s": round(wait)}))
@@ -201,13 +234,24 @@ class Handler:
             if self.busy == "route" and self.job_sending:
                 self.store.job_update(self.job_sending, status="failed", done_at=now, error="radio did not answer")
                 self.job_sending = None
+            if self.busy == "advert" and self.advert_job:
+                self.store.job_update(self.advert_job, status="failed", done_at=now, error="radio did not answer")
+                self.advert_job = None
+            if self.busy in ("telemetry", "battery") and self.telemetry_job:
+                self.store.job_update(self.telemetry_job, status="failed" if self.busy == "telemetry" else "done",
+                                      done_at=now, error="radio did not answer" if self.busy == "telemetry" else None)
+                self.telemetry_job = None
             self.scan_next = None
             self._done()
         for key, (jid, deadline, args) in list(self.awaiting_result.items()):
             if now > deadline:
                 self.late_ok[key] = (jid, args.get("sent_at", now), now + LATE_ANSWER_WINDOW)
                 why = ("no answer: a repeater on the route did not relay it, or is out of range"
-                       if key[0] == "trace" else "no answer from the node (it may be out of range or offline)")
+                       if key[0] == "trace"
+                       else "no answer. Companions answer only if their owner allows telemetry requests; repeaters "
+                            "and room servers only after a login. It may also be out of range or offline."
+                       if key[0] == "telem"
+                       else "no answer from the node (it may be out of range or offline)")
                 self._route_result(key, {}, error=why)
         for ack, (oid, deadline) in list(self.awaiting_ack.items()):
             if now > deadline:
@@ -219,6 +263,12 @@ class Handler:
                 else:
                     self.store.outbox_update(oid, status="failed", done_at=now,
                                              error=f"no delivery confirmation after {MAX_DM_ATTEMPTS} tries")
+        if self.outbox_enabled and now - self._last_watch_check >= WATCH_CHECK:
+            self._last_watch_check = now
+            self._queue_watched(now)
+        if self.outbox_enabled and now >= self.next_telemetry:
+            self.next_telemetry = now + TELEMETRY_INTERVAL
+            self.want_telemetry = True
         if self.outbox_enabled and not self.busy and now - self._last_outbox_poll >= OUTBOX_POLL:
             self._last_outbox_poll = now
             self._next()
@@ -258,6 +308,28 @@ class Handler:
             if self.busy == "sync":
                 self.busy_since = self.now()
                 self.send(P.sync_next_message())
+        elif code == P.PUSH_TELEMETRY_RESPONSE:
+            t = P.parse_telemetry(f)
+            prefix = t.prefix.hex()
+            rows = [(r.channel, r.metric, r.unit, r.value) for r in t.readings]
+            log.info("telemetry from %s: %s", prefix,
+                     ", ".join(f"ch{r.channel} {r.metric} {r.value:g}{r.unit}" for r in t.readings) or "nothing")
+            self_key = (self.store.get_meta("self_pubkey") or "")[:12]
+            if prefix != self_key or self.busy != "telemetry":
+                return self._remote_telemetry(prefix, rows)
+            n = self.store.record_telemetry(prefix, rows, self.telemetry_at or at or self.now())
+            if self.busy == "telemetry":
+                self.stats.setdefault("telemetry", 0)
+                self.stats["telemetry"] += n
+                self._begin("battery", P.get_battery())  # storage use, same moment
+        elif code == P.RESP_BATTERY and self.busy == "battery":
+            b = P.parse_battery(f)
+            self_key = (self.store.get_meta("self_pubkey") or "")[:12]
+            if b.storage_total_kb and self_key:
+                self.store.record_telemetry(self_key, [
+                    (0, "storage_used", "%", round(100 * b.storage_used_kb / b.storage_total_kb, 1))],
+                    self.telemetry_at or self.now())
+            self._telemetry_done()
         elif code == P.RESP_NO_MORE_MESSAGES:
             if self.busy == "sync":
                 self._done()
@@ -358,6 +430,11 @@ class Handler:
             elif self.busy == "time":
                 log.info("radio clock set")
                 self._done()
+            elif self.busy == "advert" and self.advert_job:
+                self.store.job_update(self.advert_job, status="done", done_at=self.now())
+                log.info("advert sent (job %d)", self.advert_job)
+                self.advert_job = None
+                self._done()
         elif code == P.RESP_ERR:
             err = ERR_TEXT.get(f[1] if len(f) > 1 else 0, f"radio error {f[1] if len(f) > 1 else '?'}")
             if self.busy == "send" and self.sending:
@@ -376,8 +453,49 @@ class Handler:
             elif self.busy == "time":
                 log.info("radio refused clock set: %s", err)
                 self._done()
+            elif self.busy == "advert" and self.advert_job:
+                self.store.job_update(self.advert_job, status="failed", done_at=self.now(), error=err)
+                self.advert_job = None
+                self._done()
+            elif self.busy == "telemetry":
+                self._telemetry_done(error=f"radio refused the telemetry request: {err}")
+            elif self.busy == "battery":
+                self._telemetry_done()  # sensors were stored; storage use is optional
             elif self.busy == "sync":
                 self._done()
+
+    def _remote_telemetry(self, prefix: str, rows: list) -> None:
+        """Another node's answer. Stored only if that node is being logged on purpose; the
+        job keeps the values either way, so the map can show a one-off request."""
+        key = ("telem", prefix)
+        result = {"readings": [{"channel": c, "metric": m, "unit": u, "value": v} for c, m, u, v in rows]}
+        if key in self.awaiting_result:
+            self._route_result(key, result)
+        elif not self._late_result(key, result):
+            log.info("telemetry from %s not asked for; ignored", prefix)
+            return
+        node = self.store.db.execute("SELECT pubkey FROM nodes WHERE pubkey LIKE ?", (prefix + "%",)).fetchone()
+        if node and self.store.watched(node["pubkey"]) and rows:
+            self.store.record_telemetry(prefix, rows, self.now())
+
+    def _queue_watched(self, now: float) -> None:
+        """Logged nodes that are due another request (each at most once per its interval)."""
+        due = self.store.db.execute(
+            "SELECT node FROM telemetry_watch WHERE last_request_at IS NULL OR last_request_at + interval_s <= ?",
+            (now,)).fetchall()
+        for r in due:
+            self.store.queue_job("telemetry_remote", "scheduled", target=r["node"])
+            with self.store.db:
+                self.store.db.execute("UPDATE telemetry_watch SET last_request_at = ? WHERE node = ?", (now, r["node"]))
+
+    def _telemetry_done(self, error: str | None = None) -> None:
+        if self.telemetry_job:
+            self.store.job_update(self.telemetry_job, status="failed" if error else "done",
+                                  done_at=self.now(), error=error)
+            self.telemetry_job = None
+        if error:
+            log.warning("%s", error)
+        self._done()
 
     def _scan_done(self) -> None:
         self.scan_next = None

@@ -137,6 +137,7 @@ def node_routes(store: Store, pubkey: str) -> dict | None:
         "home": {"lat": home[0], "lon": home[1]} if home else None,
         "routes": routes,
         "route_job": route_job_view(store, latest_route_job(store, pubkey)),
+        "telemetry": node_telemetry(store, node),
     }
 
 
@@ -257,6 +258,42 @@ def _dm_name(store: Store, prefix: str) -> str:
     return m["name"] if m and m["name"] else f"#{prefix[:8]}"
 
 
+class SenderLookup:
+    """Which node sent a message, for the clickable names in the chat. Channel messages carry only
+    the sender's name, so it is matched by name; when several nodes share it, the one heard most
+    recently wins and `matches` says how many there were. DMs carry a key prefix."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.self_key = store.get_meta("self_pubkey") or ""
+        self.cache: dict[tuple, dict | None] = {}
+
+    def _info(self, rows) -> dict | None:
+        rows = [r for r in rows if r["pubkey"] != self.self_key]
+        if not rows:
+            return None
+        r = rows[0]
+        return {"key": r["pubkey"], "name": r["name"], "type": r["node_type"] or "?",
+                "located": r["lat"] is not None, "last_heard": r["last_heard"],
+                "heard_live": r["receptions"] > 0, "matches": len(rows)}
+
+    def by_name(self, name: str | None) -> dict | None:
+        if not name:
+            return None
+        if ("n", name) not in self.cache:
+            rows = self.store.db.execute(
+                "SELECT * FROM nodes WHERE name = ? ORDER BY last_heard DESC", (name,)).fetchall()
+            self.cache[("n", name)] = self._info(rows)
+        return self.cache[("n", name)]
+
+    def by_prefix(self, prefix: str) -> dict | None:
+        if ("p", prefix) not in self.cache:
+            rows = self.store.db.execute(
+                "SELECT * FROM nodes WHERE pubkey LIKE ? ORDER BY last_heard DESC", (prefix + "%",)).fetchall()
+            self.cache[("p", prefix)] = self._info(rows)
+        return self.cache[("p", prefix)]
+
+
 def chats(store: Store) -> dict:
     """Every known conversation: radio channels, channels heard but not readable, and DMs."""
     channels = []
@@ -332,16 +369,19 @@ def chat_thread(store: Store, channel: int | None = None, dm: str | None = None,
             (dm, limit),
         ).fetchall()
     out = []
+    who = SenderLookup(store)
+    dm_node = who.by_prefix(dm) if dm is not None else None
     for r in rows:
         if r["kind"] == "channel":
             sender, text = _split_channel_text(r["text"])
+            node = who.by_name(sender)
         else:
-            sender, text = title, r["text"]
+            sender, text, node = title, r["text"], dm_node
         hops = r["hops"]
         if hops is not None and hops >= 0:
             hops &= 0x3F  # rows stored before 2026-11-27 kept the raw byte (e.g. 69 = 5 hops)
         out.append({"received_at": r["received_at"], "sender_ts": r["sender_ts"], "sender": sender,
-                    "text": text, "snr": r["snr"], "hops": hops, "mine": False})
+                    "text": text, "snr": r["snr"], "hops": hops, "mine": False, "node": node})
 
     # Messages sent from this page, with their delivery status.
     if channel is not None:
@@ -361,6 +401,7 @@ def chat_thread(store: Store, channel: int | None = None, dm: str | None = None,
     in_flight = ("queued", "sending") if channel is not None else ("queued", "sending", "sent")
     pending = any(m.get("mine") and m["status"] in in_flight for m in out)
     return {"title": title, "kind": "channel" if channel is not None else "dm", "messages": out,
+            "prefix": dm, "node": dm_node,
             "pending": pending, "max_bytes": max_text_bytes(store, channel is not None)}
 
 
@@ -459,6 +500,109 @@ def queue_route_job(store: Store, key: str, client: str) -> dict:
     return {"id": jid, "kind": kind}
 
 
+ADVERT_MIN_INTERVAL = 30   # s between any two adverts
+FLOOD_ADVERT_MIN_INTERVAL = 300  # s between flood adverts: every repeater re-sends one
+
+
+def queue_advert(store: Store, flood: bool, client: str) -> dict:
+    now = time.time()
+    last = store.db.execute("SELECT MAX(created_at) FROM radio_jobs WHERE kind = 'advert'").fetchone()[0]
+    if last and now - last < ADVERT_MIN_INTERVAL:
+        raise SendError(f"One advert every {ADVERT_MIN_INTERVAL} s.", 429)
+    if flood:
+        last = store.db.execute("SELECT MAX(created_at) FROM radio_jobs WHERE kind = 'advert' AND args LIKE "
+                                "'%\"flood\": true%'").fetchone()[0]
+        if last and now - last < FLOOD_ADVERT_MIN_INTERVAL:
+            wait = int(FLOOD_ADVERT_MIN_INTERVAL - (now - last)) + 1
+            raise SendError(f"A flood advert goes to every repeater; one every {FLOOD_ADVERT_MIN_INTERVAL // 60} "
+                            f"minutes (try again in {wait} s).", 429)
+    jid = store.queue_job("advert", client, args={"flood": bool(flood)})
+    return {"id": jid, "kind": "advert", "flood": bool(flood)}
+
+
+TELEMETRY_RANGES = {"1h": 3600, "24h": 86400, "1w": 7 * 86400, "2w": 14 * 86400, "1m": 30 * 86400, "all": None}
+TELEMETRY_MAX_POINTS = 300  # per metric; longer ranges are averaged into buckets
+TELEMETRY_READ_MIN_INTERVAL = 30  # s between "Read now" presses
+TELEMETRY_LIST = 30  # newest readings listed under the charts
+
+
+def telemetry_data(store: Store, rng: str = "24h", now: float | None = None, node: str | None = None) -> dict:
+    """A node's sensor history (default: this radio), one series per (channel, metric)."""
+    now = time.time() if now is None else now
+    self_node = (store.get_meta("self_pubkey") or "")[:12]
+    node = node or self_node
+    is_self = node == self_node
+    span = TELEMETRY_RANGES[rng]
+    first = store.db.execute("SELECT MIN(at), MAX(at) FROM telemetry WHERE node = ?", (node,)).fetchone()
+    start = now - span if span else (first[0] or now)
+    bucket = max(1.0, (now - start) / TELEMETRY_MAX_POINTS)
+    series = {}
+    for r in store.db.execute(
+            "SELECT channel, metric, unit, CAST(at / ? AS INTEGER) b, AVG(at) t, AVG(value) v, COUNT(*) n"
+            " FROM telemetry WHERE node = ? AND at >= ? GROUP BY channel, metric, b ORDER BY t",
+            (bucket, node, start)):
+        s = series.setdefault((r["channel"], r["metric"]),
+                              {"channel": r["channel"], "metric": r["metric"], "unit": r["unit"], "points": []})
+        s["points"].append([round(r["t"], 1), round(r["v"], 3)])
+    latest = {}
+    for r in store.db.execute(
+            "SELECT channel, metric, unit, at, value FROM telemetry t WHERE node = ? AND at = "
+            "(SELECT MAX(at) FROM telemetry WHERE node = t.node AND channel = t.channel AND metric = t.metric)",
+            (node,)):
+        latest[(r["channel"], r["metric"])] = {"at": r["at"], "value": r["value"]}
+    for k, s in series.items():
+        s["latest"] = latest.get(k)
+    # Newest readings, one entry per poll (all values stored at the same moment).
+    times = [r[0] for r in store.db.execute(
+        "SELECT DISTINCT at FROM telemetry WHERE node = ? ORDER BY at DESC LIMIT ?", (node, TELEMETRY_LIST))]
+    readings = []
+    if times:
+        rows = store.db.execute(
+            f"SELECT at, channel, metric, unit, value FROM telemetry WHERE node = ? AND at IN ({','.join('?' * len(times))})"
+            " ORDER BY at DESC, channel, metric", (node, *times)).fetchall()
+        for r in rows:
+            if not readings or readings[-1]["at"] != r["at"]:
+                readings.append({"at": r["at"], "values": []})
+            readings[-1]["values"].append({"channel": r["channel"], "metric": r["metric"], "unit": r["unit"],
+                                           "value": r["value"]})
+    me = store.db.execute("SELECT name FROM nodes WHERE pubkey LIKE ?", (node + "%",)).fetchone() if node else None
+    from .listener import TELEMETRY_INTERVAL
+    full = store.db.execute("SELECT pubkey FROM nodes WHERE pubkey LIKE ?", (node + "%",)).fetchone() if node else None
+    w = store.db.execute("SELECT * FROM telemetry_watch WHERE node = ?", (full["pubkey"],)).fetchone() if full else None
+    if is_self:
+        row = store.db.execute("SELECT * FROM radio_jobs WHERE kind = 'telemetry' ORDER BY id DESC LIMIT 1").fetchone()
+        job = advert_job_view(row) if row else None
+    else:
+        job = remote_job_view(store.db.execute(
+            "SELECT * FROM radio_jobs WHERE kind = 'telemetry_remote' AND target = ? ORDER BY id DESC LIMIT 1",
+            (full["pubkey"] if full else "",)).fetchone())
+    return {
+        "node": {"node": node, "key": full["pubkey"] if full else None, "self": is_self,
+                 "name": (me["name"] if me else None) or (store.get_meta("self_name") if is_self else None) or node,
+                 "watched": bool(w)},
+        "profiles": telemetry_profiles(store),
+        "range": rng, "from": start, "to": now, "bucket_s": bucket,
+        "interval_s": TELEMETRY_INTERVAL if is_self else (w["interval_s"] if w else WATCH_INTERVAL),
+        "first_at": first[0], "last_at": first[1],
+        "series": sorted(series.values(), key=lambda s: (s["channel"], s["metric"])),
+        "readings": readings,
+        "job": job,
+    }
+
+
+def queue_telemetry_read(store: Store, client: str) -> dict:
+    last = store.db.execute("SELECT MAX(created_at) FROM radio_jobs WHERE kind = 'telemetry'").fetchone()[0]
+    if last and time.time() - last < TELEMETRY_READ_MIN_INTERVAL:
+        raise SendError(f"One reading every {TELEMETRY_READ_MIN_INTERVAL} s.", 429)
+    return {"id": store.queue_job("telemetry", client), "kind": "telemetry"}
+
+
+def advert_job_view(job) -> dict:
+    out = {k: job[k] for k in ("id", "kind", "status", "created_at", "done_at", "error")}
+    out["flood"] = bool(json.loads(job["args"] or "{}").get("flood"))  # adverts only
+    return out
+
+
 def route_job_view(store: Store, job) -> dict | None:
     """A trace/discovery job with hop names filled in, for the route card."""
     if job is None:
@@ -479,6 +623,97 @@ def route_job_view(store: Store, job) -> dict | None:
         for k in ("out_path", "in_path"):
             p = result.get(k)
             out[k] = None if p is None else [res.name(h) for h in (p.split(",") if p else [])]
+    return out
+
+
+def remote_job_view(job) -> dict | None:
+    if job is None:
+        return None
+    out = {k: job[k] for k in ("id", "kind", "status", "created_at", "done_at", "error")}
+    out["scheduled"] = job["client"] == "scheduled"
+    result = json.loads(job["result"]) if job["result"] else {}
+    out["stage"] = result.get("stage")
+    out["late_s"] = result.get("late_s")
+    out["readings"] = result.get("readings")
+    return out
+
+
+def node_telemetry(store: Store, node) -> dict:
+    """Telemetry state for one node's card: last request and answer, and whether it is logged."""
+    job = store.db.execute(
+        "SELECT * FROM radio_jobs WHERE kind = 'telemetry_remote' AND target = ? ORDER BY id DESC LIMIT 1",
+        (node["pubkey"],)).fetchone()
+    w = store.db.execute("SELECT * FROM telemetry_watch WHERE node = ?", (node["pubkey"],)).fetchone()
+    logged = store.db.execute("SELECT COUNT(DISTINCT at) FROM telemetry WHERE node = ?",
+                              (node["pubkey"][:12],)).fetchone()[0]
+    return {"job": remote_job_view(job), "watched": bool(w), "interval_s": w["interval_s"] if w else None,
+            "in_contacts": bool(node["from_contacts"]), "logged_readings": logged}
+
+
+REMOTE_TELEMETRY_MIN_INTERVAL = 10  # s between requests from the page (shared airtime)
+REMOTE_TELEMETRY_MAX_PER_HOUR = 30
+WATCH_INTERVAL = 3600  # s between requests for a logged node
+
+
+def queue_remote_telemetry(store: Store, key: str, client: str) -> dict:
+    if not store.db.execute("SELECT 1 FROM nodes WHERE pubkey = ?", (key,)).fetchone():
+        raise SendError("Unknown node.", 404)
+    now = time.time()
+    last = store.db.execute("SELECT MAX(created_at) FROM radio_jobs WHERE kind = 'telemetry_remote'"
+                            " AND client != 'scheduled'").fetchone()[0]
+    if last and now - last < REMOTE_TELEMETRY_MIN_INTERVAL:
+        raise SendError(f"One telemetry request every {REMOTE_TELEMETRY_MIN_INTERVAL} s (shared airtime).", 429)
+    hour = store.db.execute("SELECT COUNT(*) FROM radio_jobs WHERE kind = 'telemetry_remote' AND created_at > ?"
+                            " AND client != 'scheduled'", (now - 3600,)).fetchone()[0]
+    if hour >= REMOTE_TELEMETRY_MAX_PER_HOUR:
+        raise SendError(f"Limit of {REMOTE_TELEMETRY_MAX_PER_HOUR} telemetry requests per hour reached.", 429)
+    return {"id": store.queue_job("telemetry_remote", client, target=key), "kind": "telemetry_remote"}
+
+
+def set_watch(store: Store, key: str, on: bool, client: str) -> dict:
+    """Start or stop logging a node. Starting also keeps the answer just requested (if any, and
+    less than an hour old), so the log begins with what was on screen. Stopping keeps history."""
+    node = store.db.execute("SELECT * FROM nodes WHERE pubkey = ?", (key,)).fetchone()
+    if not node:
+        raise SendError("Unknown node.", 404)
+    now = time.time()
+    with store.db:
+        if not on:
+            store.db.execute("DELETE FROM telemetry_watch WHERE node = ?", (key,))
+        else:
+            job = store.db.execute(
+                "SELECT * FROM radio_jobs WHERE kind = 'telemetry_remote' AND target = ? AND status = 'done'"
+                " ORDER BY id DESC LIMIT 1", (key,)).fetchone()
+            fresh = job and job["done_at"] and now - job["done_at"] < 3600
+            store.db.execute(
+                "INSERT OR IGNORE INTO telemetry_watch(node, added_at, client, interval_s, last_request_at)"
+                " VALUES (?, ?, ?, ?, ?)", (key, now, client, WATCH_INTERVAL, job["done_at"] if fresh else None))
+            readings = (json.loads(job["result"] or "{}").get("readings") or []) if fresh else []
+            if readings and not store.db.execute("SELECT 1 FROM telemetry WHERE node = ? AND at = ?",
+                                                 (key[:12], job["done_at"])).fetchone():
+                store.db.executemany(
+                    "INSERT INTO telemetry(at, node, channel, metric, unit, value) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(job["done_at"], key[:12], r["channel"], r["metric"], r["unit"], r["value"]) for r in readings])
+    return node_telemetry(store, node)
+
+
+def telemetry_profiles(store: Store) -> list[dict]:
+    """Whose telemetry can be shown: this radio, then logged nodes, then nodes with history only."""
+    self_key = store.get_meta("self_pubkey") or ""
+    out = [{"node": self_key[:12], "key": self_key, "name": store.get_meta("self_name") or "This radio",
+            "self": True, "watched": False}]
+    seen = {self_key[:12]}
+    rows = store.db.execute(
+        """SELECT n.pubkey, n.name, n.node_type, w.node IS NOT NULL watched
+           FROM nodes n LEFT JOIN telemetry_watch w ON w.node = n.pubkey
+           WHERE w.node IS NOT NULL OR substr(n.pubkey, 1, 12) IN (SELECT DISTINCT node FROM telemetry)
+           ORDER BY watched DESC, n.name COLLATE NOCASE""").fetchall()
+    for r in rows:
+        if r["pubkey"][:12] in seen:
+            continue
+        seen.add(r["pubkey"][:12])
+        out.append({"node": r["pubkey"][:12], "key": r["pubkey"], "name": r["name"] or r["pubkey"][:12],
+                    "type": r["node_type"], "self": False, "watched": bool(r["watched"])})
     return out
 
 
@@ -633,7 +868,8 @@ def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
                         auth.change_password(store, token, cur, new)
                         log.info("password changed from %s", self._client())
                         return self._json({"ok": True})
-                    if path in ("/api/send", "/api/radio/import-contacts", "/api/radio/trace"):
+                    if path in ("/api/send", "/api/radio/import-contacts", "/api/radio/trace", "/api/radio/advert",
+                                "/api/radio/telemetry", "/api/telemetry/watch"):
                         s = auth.session(store, token)
                         if not s:
                             return self._json({"error": "Log in first."}, HTTPStatus.UNAUTHORIZED)
@@ -641,6 +877,34 @@ def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
                             return self._json({"error": "Change the default password first."}, HTTPStatus.FORBIDDEN)
                         if path == "/api/send":
                             return self._json(queue_send(store, body, self._client()))
+                        key = body.get("key")
+                        if path in ("/api/radio/telemetry", "/api/telemetry/watch") and key is not None and (
+                                not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key)):
+                            return self._json({"error": "key must be a 64-char hex public key"},
+                                              HTTPStatus.BAD_REQUEST)
+                        if path == "/api/telemetry/watch":
+                            if key is None or not isinstance(body.get("on"), bool):
+                                return self._json({"error": "key and on (true/false) required"},
+                                                  HTTPStatus.BAD_REQUEST)
+                            r = set_watch(store, key, body["on"], self._client())
+                            log.info("telemetry logging %s for %s by %s", "on" if body["on"] else "off",
+                                     key[:12], self._client())
+                            return self._json(r)
+                        if path == "/api/radio/telemetry" and key is not None:
+                            r = queue_remote_telemetry(store, key, self._client())
+                            log.info("telemetry request for %s by %s (job %d)", key[:12], self._client(), r["id"])
+                            return self._json(r)
+                        if path == "/api/radio/telemetry":
+                            r = queue_telemetry_read(store, self._client())
+                            log.info("telemetry reading requested by %s (job %d)", self._client(), r["id"])
+                            return self._json(r)
+                        if path == "/api/radio/advert":
+                            if not isinstance(body.get("flood"), bool):
+                                return self._json({"error": "flood must be true or false"}, HTTPStatus.BAD_REQUEST)
+                            r = queue_advert(store, body["flood"], self._client())
+                            log.info("%s advert requested by %s (job %d)", "flood" if r["flood"] else "zero-hop",
+                                     self._client(), r["id"])
+                            return self._json(r)
                         if path == "/api/radio/trace":
                             key = body.get("key")
                             if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
@@ -683,9 +947,27 @@ def make_handler(db_path: str, static_dir: Path | None, tiles_dir: Path | None):
                         if not jid.isdigit():
                             return self._json({"error": "id required"}, HTTPStatus.BAD_REQUEST)
                         job = store.db.execute("SELECT * FROM radio_jobs WHERE id = ?", (int(jid),)).fetchone()
+                        if job and job["kind"] in ("advert", "telemetry"):
+                            return self._json(advert_job_view(job))
+                        if job and job["kind"] == "telemetry_remote":
+                            return self._json(remote_job_view(job))
                         if not job or job["kind"] not in ("trace", "discover"):
                             return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                         return self._json(route_job_view(store, job))
+                    finally:
+                        store.close()
+                if path == "/api/telemetry":
+                    q = parse_qs(url.query)
+                    rng = q.get("range", ["24h"])[0]
+                    if rng not in TELEMETRY_RANGES:
+                        return self._json({"error": "range must be one of " + ", ".join(TELEMETRY_RANGES)},
+                                          HTTPStatus.BAD_REQUEST)
+                    node = q.get("node", [None])[0]
+                    if node is not None and not re.fullmatch(r"[0-9a-f]{12}", node):
+                        return self._json({"error": "node must be 12 hex characters"}, HTTPStatus.BAD_REQUEST)
+                    store = Store(db_path)
+                    try:
+                        return self._json(telemetry_data(store, rng, node=node))
                     finally:
                         store.close()
                 if path == "/api/settings":

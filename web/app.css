@@ -95,7 +95,13 @@ a.conv.active { background: var(--hover); border-left-color: var(--accent); }
 .bubble.mine.failed { background: #2563eb; border: 2px solid #dc2626; }
 .bubble.mine.failed .meta { color: #fecaca; font-weight: 600; }
 /* consecutive messages from the same side sit closer together */
-.bubble + .bubble { margin-top: 2px; }
+.bubble + .bubble, .msg-in + .msg-in { margin-top: 2px; }
+/* incoming message with its reply arrow on the right */
+.msg-in { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.msg-in .bubble { margin: 0; }
+.reply { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%;
+  background: none; color: var(--muted); cursor: pointer; }
+.reply:hover, .reply:focus-visible { background: var(--hover); color: var(--fg); }
 
 /* compose */
 #compose form { display: flex; flex-direction: column; gap: 6px; }
@@ -304,7 +310,97 @@ ol.legs li { display: flex; justify-content: space-between; gap: 8px; padding: 2
 .node-row .route { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #panel > footer { font-size: 11px; }
 
+/* Node browser as a pull-up sheet on phones (desktop: a column beside the map, no handle). */
+#sheet-toggle { display: none; }
 @media (max-width: 800px) {
-  /* Searching on a phone: the results get the space above the keyboard. */
-  #view-map.searching #map-wrap { display: none; }
+  #view-map { position: relative; }
+  #view-map #map-wrap { flex: 1; height: auto; min-height: 0; }
+  #panel { flex: none; background: var(--bg); border-top: 1px solid var(--border); border-radius: 14px 14px 0 0; box-shadow: 0 -4px 14px rgba(0,0,0,.25); }
+  #panel .panel-head { padding-top: 0; border-bottom: 0; }
+  #sheet-toggle { display: flex; justify-content: center; align-items: center; width: 100%; height: 26px; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; }
+  #sheet-toggle svg { transition: transform .2s; }
+  /* Collapsed: handle and search box only. */
+  #view-map:not(.sheet-open) .filters, #view-map:not(.sheet-open) #list-summary,
+  #view-map:not(.sheet-open) #node-list, #view-map:not(.sheet-open) #panel > footer { display: none; }
+  /* Open: over the map, leaving a strip of map at the top so it reads as a sheet. */
+  #view-map.sheet-open #panel { position: absolute; left: 0; right: 0; bottom: 0; top: 8%; z-index: 20; }
+  #view-map.sheet-open .panel-head { border-bottom: 1px solid var(--border); }
+  #view-map.sheet-open #sheet-toggle svg { transform: rotate(180deg); }
 }
+
+/* Send advert, top of the chat list (logged in only) */
+#advert-bar { margin: 12px 14px 0; }
+#advert-bar:empty { display: none; }
+#advert-bar p { margin: 4px 0; }
+.advert-choices { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; }
+.advert-choices .btn span { display: block; font-size: 11px; color: var(--muted); font-weight: normal; }
+
+/* Chat: sender names link to their node */
+.who-link { font: inherit; font-weight: 600; font-size: 12.5px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+#chat-title .who-link { font-size: inherit; }
+.who-noloc { font-size: 10px; font-weight: 700; color: var(--muted); border: 1px solid var(--border); border-radius: 50%; padding: 0 4px; vertical-align: 1px; }
+.sender-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 8px 0; font-size: 13px; }
+.sender-facts dt { color: var(--muted); }
+.sender-facts dd { margin: 0; word-break: break-word; }
+#dlg-sender h2 { margin: 0 0 4px; }
+#sender-list[hidden] { display: none; }
+
+/* Telemetry: own sensors. One small chart per measurement (one scale each). */
+:root { --series: #2563eb; }  /* 5.2:1 on white */
+@media (prefers-color-scheme: dark) { :root { --series: #60a5fa; } }  /* 7.0:1 on the dark page */
+#view-telemetry { overflow: auto; }
+#telemetry { width: min(960px, 100%); margin: 0 auto; padding: 16px; }
+.t-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.t-head h2 { margin: 0 0 2px; font-size: 18px; }
+.t-ranges { display: flex; margin: 12px 0; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; width: fit-content; max-width: 100%; }
+.t-ranges button { font: inherit; font-size: 13px; padding: 6px 14px; border: 0; border-left: 1px solid var(--border); background: none; color: var(--fg); cursor: pointer; }
+.t-ranges button:first-child { border-left: 0; }
+.t-ranges button.active { background: var(--hover); font-weight: 600; }
+.t-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.t-tile { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: grid; gap: 2px; }
+.t-tile b { font-size: 17px; font-variant-numeric: tabular-nums; }
+.t-charts { display: grid; grid-template-columns: 1fr; gap: 10px; }
+@media (min-width: 900px) { .t-charts { grid-template-columns: 1fr 1fr; } }
+.t-chart { position: relative; }
+.t-chart h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+.tchart { display: block; max-width: 100%; touch-action: pan-y; }
+.tchart .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.tchart .dot, .tchart .hover { fill: var(--series); stroke: var(--bg); stroke-width: 2; }
+.tchart .grid { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.tchart .cross { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.tchart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ttip { margin-top: 2px; min-height: 1.4em; }
+.ttip[hidden] { display: block; visibility: hidden; }
+.t-sub { margin: 18px 0 2px; font-size: 14px; }
+.t-list { display: grid; gap: 6px; margin-top: 8px; }
+.t-reading { padding: 8px 12px; }
+.t-vals { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px 14px; margin-top: 4px; font-size: 13px; font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) {
+  #views a { padding: 5px 8px; }
+  #telemetry { padding: 12px; }
+  .t-ranges button { padding: 6px 10px; }
+}
+
+/* Node card: telemetry */
+.telem-box { padding-top: 4px; }
+.telem-box > p:first-child { margin-top: 0; }
+.telem-btns { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
+.telem-vals { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 4px 0; font-size: 12.5px; }
+.telem-vals dt { color: var(--muted); }
+.telem-vals dd { margin: 0; font-variant-numeric: tabular-nums; }
+/* Telemetry tab: whose telemetry */
+.t-profile { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.t-profile select { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); max-width: 100%; }
+.t-btns { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+
+/* Expanded node card: Route | Telemetry */
+.card-tabs { display: flex; gap: 0; margin: 8px 0 4px; border-bottom: 1px solid var(--border); }
+.card-tabs button { font: inherit; font-size: 13px; padding: 6px 12px; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: none; color: var(--muted); cursor: pointer; }
+.card-tabs button.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
+
+/* Node card: Message tab */
+.dm-peek { display: grid; gap: 6px; margin: 6px 0; font-size: 13px; }
+.dm-peek > div { padding: 5px 9px; border-radius: 10px; background: var(--hover); border: 1px solid var(--border); width: fit-content; max-width: 90%; }
+.dm-peek > div.mine { margin-left: auto; background: #2563eb; border-color: #2563eb; color: #fff; }
+.dm-peek > div.mine .muted { color: rgba(255, 255, 255, .8); }
+.dm-peek > div > div { word-break: break-word; }

@@ -19,6 +19,7 @@
     <nav id="views">
       <a href="#map" data-view="map" class="active">Map</a>
       <a href="#chat" data-view="chat">Chat</a>
+      <a href="#telemetry" data-view="telemetry">Telemetry</a>
       <a href="#settings" data-view="settings" id="nav-settings" hidden>Settings</a>
     </nav>
     <span id="station" class="muted"></span>
@@ -45,6 +46,14 @@
       <p class="muted small">At least 10 characters.</p>
       <p class="error" hidden></p>
       <div class="actions"><button type="button" class="cancel">Cancel</button><button type="submit" class="btn primary">Save</button></div>
+    </form>
+  </dialog>
+
+  <!-- Chat: a sender that is not on the map (no location, or no node known by that name). -->
+  <dialog id="dlg-sender">
+    <form method="dialog">
+      <div class="sender-body"></div>
+      <div class="actions"><a class="btn" id="sender-list" hidden>Show in node list</a><button type="submit" class="btn primary">Close</button></div>
     </form>
   </dialog>
 
@@ -80,6 +89,11 @@
 
     <aside id="panel">
       <header class="panel-head">
+        <!-- Phones: the node browser is a sheet over the map. Collapsed it shows only this handle and
+             the search box; the arrow (or a swipe on the handle) pulls it up and pushes it down. -->
+        <button id="sheet-toggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show the node list">
+          <svg viewBox="0 0 24 12" width="28" height="14" aria-hidden="true"><path d="M3 10 L12 3 L21 10" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
         <input id="node-search" type="search" placeholder="Search nodes by name" autocomplete="off" enterkeyhint="search" aria-label="Search nodes by name">
         <div class="filters">
           <select id="f-type" aria-label="Node type">
@@ -109,6 +123,10 @@
       <div id="node-list" class="tab"></div>
       <footer class="muted"><span id="stats"></span> · <span id="updated"></span> · map © OpenStreetMap</footer>
     </aside>
+  </main>
+
+  <main id="view-telemetry" class="view" hidden>
+    <div id="telemetry"></div>
   </main>
 
   <main id="view-settings" class="view" hidden>

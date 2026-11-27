@@ -7,6 +7,7 @@ import { layoutRoute } from './route-layout.js';
 import { hideChat, onChatHashChange, showChat } from './chat.js';
 import { fullyLoggedIn, initAuth, onAuthChange, post } from './auth.js';
 import { hideSettings, initSettings, showSettings } from './settings.js';
+import { describeReadings, hideTelemetry, onTelemetryHashChange, showTelemetry } from './telemetry.js';
 
 // MapLibre v6 loads its worker relative to its own bundle unless told otherwise. Must be
 // set before the first Map is constructed (taco-analyzer hit this as net::ERR_FAILED).
@@ -51,6 +52,11 @@ let selected = null; // { key, detail, routeIdx }
 // The route card opens small (name and one summary line); "…" shows the route, the trace
 // button and the rest. Stays open across refreshes of the same node; a new node starts small.
 let cardExpanded = false;
+// Expanded card: which tab (Message | Route | Telemetry). Kept across nodes, so checking several
+// nodes' telemetry stays one tap each. Message exists only for companions (repeaters and room
+// servers do not take direct messages); for other nodes the card falls back to Route.
+let cardTab = 'message';
+const dmCache = new Map(); // key -> { at, thread } recent DMs for the Message tab
 
 // ------------------------------------------------------------------ overview layers
 
@@ -180,24 +186,60 @@ function renderRouteCard() {
   const hopsText = route ? (route.hops.length === 0 ? 'direct' : `${route.hops.length} hop${route.hops.length === 1 ? '' : 's'}`) : '? hops';
   const heardText = node.receptions === 0 && node.from_contacts ? 'contact list, not heard live yet' : `heard ${ago(node.last_heard)}`;
   card.classList.toggle('expanded', cardExpanded);
+  const tab = cardTabs(node).some(([k]) => k === cardTab) ? cardTab : 'route';
   card.innerHTML =
     `<div class="card-head"><div><b>${esc(node.name || node.pubkey.slice(0, 12))}</b>${typeBadge(node.node_type)}` +
     `<div class="muted small">${where} · ${hopsText} · ${heardText}</div></div>` +
-    `<div class="card-btns"><button class="more" title="${cardExpanded ? 'Less' : 'More: route, trace'}" aria-expanded="${cardExpanded}">…</button>` +
+    `<div class="card-btns"><button class="more" title="${cardExpanded ? 'Less' : 'More: messages, route, telemetry'}" aria-expanded="${cardExpanded}">…</button>` +
     `<button class="close" title="close">×</button></div></div>` +
     (cardExpanded
       ? `<div class="muted small">${
           node.receptions === 0 && node.from_contacts ? `last advert ${ago(node.last_heard)}` : `first heard ${ago(node.first_heard)}`
         }</div>` +
-        (routes.length > 1 ? `<div class="route-tabs">${tabs}</div>` : '') +
-        body +
-        // Companion (chat) nodes can receive direct messages; repeaters and rooms need logins of their own.
-        (node.node_type === 'chat'
-          ? `<p><a class="btn" href="#chat/dm/${esc(node.pubkey.slice(0, 12))}">Message ${esc(node.name || 'this node')}</a></p>`
-          : '') +
-        routeJobHtml(selected.detail)
+        `<div class="card-tabs" role="tablist">` +
+        cardTabs(node)
+          .map(([k, l]) => `<button role="tab" data-ctab="${k}" aria-selected="${tab === k}" class="${tab === k ? 'active' : ''}">${l}</button>`)
+          .join('') +
+        `</div>` +
+        (tab === 'message'
+          ? messageHtml(node)
+          : tab === 'route'
+            ? (routes.length > 1 ? `<div class="route-tabs">${tabs}</div>` : '') + body + routeJobHtml(selected.detail)
+            : telemetryHtml(selected.detail))
       : '');
   card.hidden = false;
+}
+
+function cardTabs(node) {
+  return [...(node.node_type === 'chat' ? [['message', 'Message']] : []), ['route', 'Route'], ['telemetry', 'Telemetry']];
+}
+
+// Message tab: the last few direct messages with this node, and the way into the conversation.
+function messageHtml(node) {
+  const prefix = node.pubkey.slice(0, 12);
+  const name = node.name || 'this node';
+  const cached = dmCache.get(node.pubkey);
+  if (!cached || Date.now() - cached.at > 20_000) loadDms(node.pubkey, prefix);
+  const msgs = (cached?.thread?.messages || []).slice(-3);
+  const list = !cached?.thread
+    ? '<p class="small muted">Loading…</p>'
+    : msgs.length
+      ? `<div class="dm-peek">${msgs.map((m) => `<div class="${m.mine ? 'mine' : ''}"><span class="muted small">${
+          m.mine ? 'you' : esc(name)} · ${ago(m.received_at)}</span><div>${esc(m.text)}</div></div>`).join('')}</div>`
+      : '<p class="small muted">No direct messages with this node yet.</p>';
+  return `${list}<p><a class="btn primary" href="#chat/dm/${esc(prefix)}">${msgs.length ? 'Open conversation' : `Message ${esc(name)}`}</a></p>`;
+}
+
+async function loadDms(key, prefix) {
+  dmCache.set(key, { at: Date.now(), thread: dmCache.get(key)?.thread ?? null, loading: true });
+  try {
+    const res = await fetch(`api/chat?dm=${prefix}`);
+    const thread = res.ok ? await res.json() : { messages: [] }; // 404: no conversation yet
+    dmCache.set(key, { at: Date.now(), thread });
+  } catch {
+    dmCache.set(key, { at: Date.now(), thread: { messages: [] } });
+  }
+  if (selected?.key === key && cardExpanded) renderRouteCard();
 }
 
 // ------------------------------------------------------------------ trace / find route
@@ -231,6 +273,64 @@ function routeJobHtml(detail) {
   }
   if (j && j.status === 'done' && j.late_s) result += `<p class="small muted">The answer came late, after ${j.late_s} s.</p>`;
   return `<div class="route-job"><button class="btn primary" data-route-job title="${help}" ${busy ? 'disabled' : ''}>${label}</button>${result}</div>`;
+}
+
+// ------------------------------------------------------------------ telemetry (node card)
+// Asking is a one-off: the answer is shown here and not stored. "Log every hour" stores it
+// (and the answers after it) and adds the node to the Telemetry tab.
+
+function telemetryHtml(detail) {
+  const t = detail.telemetry;
+  if (!t) return '';
+  const prefix = detail.node.pubkey.slice(0, 12);
+  const j = t.job;
+  const busy = j && (j.status === 'queued' || j.status === 'running');
+  let result = '';
+  if (j && busy) result = `<p class="small muted">⏳ ${j.stage === 'sent' ? 'Asked, waiting for the answer…' : 'Waiting for the radio…'}</p>`;
+  else if (j && j.status === 'failed') result = `<p class="small error-text">✗ ${esc(j.error)}</p>`;
+  else if (j && j.status === 'done') {
+    const rows = describeReadings(j.readings || []);
+    result = rows.length
+      ? `<p class="small muted">Answer ${ago(j.done_at)}${j.late_s ? ` (late, after ${j.late_s} s)` : ''}:</p>` +
+        `<dl class="telem-vals">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`
+      : `<p class="small muted">It answered ${ago(j.done_at)}, but shared no readings.</p>`;
+  }
+  const buttons = fullyLoggedIn()
+    ? `<button class="btn" data-telem="ask" ${busy ? 'disabled' : ''}>${busy ? 'Asking…' : 'Request telemetry'}</button> ` +
+      `<button class="btn" data-telem="log">${t.watched ? 'Stop logging' : 'Log every hour'}</button>`
+    : '';
+  const notes = [
+    t.watched ? `Logged every ${Math.round((t.interval_s || 3600) / 60)} minutes.` : null,
+    !t.in_contacts ? "Not in the radio's contact list at the last import; the radio can only ask its contacts." : null,
+  ].filter(Boolean).map((x) => `<p class="small muted">${esc(x)}</p>`).join('');
+  const link = t.watched || t.logged_readings
+    ? `<p class="small"><a href="#telemetry/${esc(prefix)}">Open in the Telemetry tab</a></p>` : '';
+  const loggedOut = fullyLoggedIn() ? '' : '<p class="small muted">Log in to ask this node for its telemetry.</p>';
+  const intro = '<p class="small muted">Battery and sensors, if the node shares them. Asking does not store anything; ' +
+    '"Log every hour" does, and adds it to the Telemetry tab.</p>';
+  return `<div class="telem-box">${intro}<div class="telem-btns">${buttons}</div>${loggedOut}${result}${notes}${link}</div>`;
+}
+
+let telemTimer = null;
+async function pollTelemetry(key) {
+  clearTimeout(telemTimer);
+  if (!selected || selected.key !== key) return;
+  await select(key, { fly: false, keepRoute: true });
+  const j = selected?.detail.telemetry?.job;
+  if (j && (j.status === 'queued' || j.status === 'running')) telemTimer = setTimeout(() => pollTelemetry(key), 1500);
+}
+
+async function telemetryAction(what) {
+  if (!selected) return;
+  const key = selected.key;
+  try {
+    if (what === 'ask') await post('api/radio/telemetry', { key });
+    else await post('api/telemetry/watch', { key, on: !selected.detail.telemetry.watched });
+  } catch (e) {
+    selected.detail.telemetry.job = { status: 'failed', error: e.message };
+    return renderRouteCard();
+  }
+  pollTelemetry(key);
 }
 
 let routeJobTimer = null;
@@ -536,6 +636,9 @@ function init() {
     try {
       await refresh(true);
       $('#overlay-loading').hidden = true;
+      mapReady = true;
+      if (pendingNode) select(pendingNode, { center: true }); // opened via #map/node/<key>
+      pendingNode = null;
     } catch (err) {
       showError(err);
       return;
@@ -554,16 +657,25 @@ $('#legend-toggle').addEventListener('click', () => {
 
 $('#panel').addEventListener('click', (e) => {
   const row = e.target.closest('.row[data-key]');
-  if (row) select(row.dataset.key, { center: true }); // centre and zoom the map on it
+  if (!row) return;
+  if (isPhone()) setSheet(false); // show the map before flying to the node
+  select(row.dataset.key, { center: true }); // centre and zoom the map on it
 });
 
 $('#route-card').addEventListener('click', (e) => {
   if (e.target.closest('.close')) return clearSelection();
+  const ct = e.target.closest('[data-ctab]');
+  if (ct) {
+    cardTab = ct.dataset.ctab;
+    return renderRouteCard();
+  }
   if (e.target.closest('.more')) {
     cardExpanded = !cardExpanded;
     return renderRouteCard();
   }
   if (e.target.closest('[data-route-job]')) return startRouteJob();
+  const tb = e.target.closest('[data-telem]');
+  if (tb) return telemetryAction(tb.dataset.telem);
   const b = e.target.closest('[data-route]');
   if (b && selected) {
     selected.routeIdx = Number(b.dataset.route);
@@ -583,41 +695,73 @@ $('#f-sort').addEventListener('change', (e) => { filters.sort = e.target.value; 
 // Keyboard "search" key on phones: close the keyboard so the list is visible.
 $('#node-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
 
-// Phones: while typing a search, the keyboard takes half the screen and the map the rest, so the
-// results were out of sight. The map steps aside while the search box has focus. It comes back
-// 200 ms after focus leaves: on touch, blur fires before the tap's click, and an instant layout
-// change would move the list under the finger.
-$('#node-search').addEventListener('focus', () => {
-  if (matchMedia('(max-width: 800px)').matches) $('#view-map').classList.add('searching');
+// Phones: the node browser is a sheet over the map. Collapsed, the map gets the screen and only
+// the handle and search box show; open, the list takes most of the screen. Tapping the search
+// box opens it (the results then sit above the keyboard); picking a node closes it so the map
+// and the route card are in view.
+const isPhone = () => matchMedia('(max-width: 800px)').matches;
+function setSheet(open) {
+  const v = $('#view-map');
+  if (v.classList.contains('sheet-open') === open) return;
+  v.classList.toggle('sheet-open', open);
+  const t = $('#sheet-toggle');
+  t.setAttribute('aria-expanded', String(open));
+  t.setAttribute('aria-label', open ? 'Hide the node list' : 'Show the node list');
+  if (!open && document.activeElement === $('#node-search')) $('#node-search').blur();
+  map?.resize();
+}
+$('#sheet-toggle').addEventListener('click', () => setSheet(!$('#view-map').classList.contains('sheet-open')));
+$('#node-search').addEventListener('focus', () => { if (isPhone()) setSheet(true); });
+// A swipe on the handle (or the search box area) works too: up opens, down closes.
+let swipeY = null;
+$('#panel .panel-head').addEventListener('touchstart', (e) => { swipeY = e.touches[0].clientY; }, { passive: true });
+$('#panel .panel-head').addEventListener('touchend', (e) => {
+  if (swipeY == null || !isPhone()) return;
+  const dy = e.changedTouches[0].clientY - swipeY;
+  swipeY = null;
+  if (Math.abs(dy) > 40) setSheet(dy < 0);
 });
-$('#node-search').addEventListener('blur', () =>
-  setTimeout(() => {
-    if (!$('#view-map').classList.contains('searching')) return;
-    $('#view-map').classList.remove('searching');
-    map?.resize();
-  }, 200),
-);
 
 // ------------------------------------------------------------------ Map / Chat views
 
 let currentView = null;
 
+// #map/node/<key>: open a node (from a name in the chat). Centres the map on it when it has a
+// location; otherwise it is just picked in the list. The hash then goes back to #map, so a
+// reload does not fly there again; the browser's back button still returns to the chat.
+let mapReady = false;
+let pendingNode = null; // a node asked for before the map and its layers were ready
+function openNodeFromHash() {
+  const m = location.hash.match(/^#map\/node\/([0-9a-f]{64})$/);
+  if (!m) return;
+  history.replaceState(null, '', '#map');
+  if (mapReady) select(m[1], { center: true });
+  else pendingNode = m[1];
+}
+
 function applyView() {
   const h = location.hash;
-  const view = h.startsWith('#chat') ? 'chat' : h.startsWith('#settings') ? 'settings' : 'map';
+  const view = h.startsWith('#chat') ? 'chat' : h.startsWith('#settings') ? 'settings' : h.startsWith('#telemetry') ? 'telemetry' : 'map';
   if (view === currentView) {
     if (view === 'chat') onChatHashChange();
+    if (view === 'map') openNodeFromHash();
+    if (view === 'telemetry') onTelemetryHashChange();
     return;
   }
   currentView = view;
-  for (const v of ['map', 'chat', 'settings']) $(`#view-${v}`).hidden = v !== view;
+  for (const v of ['map', 'chat', 'settings', 'telemetry']) $(`#view-${v}`).hidden = v !== view;
   document.querySelectorAll('#views a').forEach((a) => a.classList.toggle('active', a.dataset.view === view));
   if (view === 'chat') showChat();
   else hideChat();
   if (view === 'settings') showSettings();
   else hideSettings();
+  if (view === 'telemetry') showTelemetry();
+  else hideTelemetry();
   // The map was laid out while hidden (zero size); let it measure again.
-  if (view === 'map') map?.resize();
+  if (view === 'map') {
+    map?.resize();
+    openNodeFromHash();
+  }
 }
 
 // Settings exist only while logged in: leaving the session (logout, expiry) leaves the view.

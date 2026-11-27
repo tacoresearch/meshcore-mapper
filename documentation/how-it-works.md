@@ -19,7 +19,7 @@ Frames: host to radio `<` + uint16 LE length + payload; radio to host `>` + uint
 | 0x16 | CMD_DEVICE_QUERY | firmware version, board, max contacts |
 | 0x0A | CMD_SYNC_NEXT_MESSAGE | pull one queued message; 0x0A reply = none left |
 | 0x02 | CMD_SEND_TXT_MSG | DM `[txt_type][attempt][timestamp u32][recipient key prefix 6][text]`; reply 0x06 SENT `[flood][ack 4][timeout u32]`, later push 0x82 with the same ack when delivered (verified) |
-| 0x07 | CMD_SEND_SELF_ADVERT | advertise (arg 1 = flood) |
+| 0x07 | CMD_SEND_SELF_ADVERT | advertise (arg 1 = flood, 0 = zero hop); the chat tab's "Send advert" button |
 | 0x03 | CMD_SEND_CHANNEL_TXT_MSG | `[txt_type][channel][timestamp u32][text]`; reply OK or ERR (verified 2026-11-27: a Public post from the phone, OK on the first try) |
 | 0x05 / 0x06 | CMD_GET/SET_DEVICE_TIME | clock read (reply 0x09) and set from the host on every connect (verified) |
 | 0x0E | CMD_SET_ADVERT_LATLON | set the radio's location |
@@ -27,6 +27,9 @@ Frames: host to radio `<` + uint16 LE length + payload; radio to host `>` + uint
 | 0x26 | CMD_SET_OTHER_PARAMS | `[manual_add, telemetry, advert_loc_policy, multi_acks]` |
 | 0x88 | PUSH_RX_LOG | every received packet: `[snr*4][rssi][raw packet]` |
 | 0x83 | PUSH_MSG_WAITING | a message is queued; triggers a sync |
+| 0x27 | CMD_SEND_TELEMETRY_REQ | with 3 reserved bytes and no key: this radio's own sensors; push 0x8B `[0][key prefix 6][CayenneLPP]` (verified 2026-11-27 on ZP69) |
+| 0x27 + key | CMD_SEND_TELEMETRY_REQ | with 3 reserved bytes and a full 32-byte key: ask another node (must be a contact, else ERR 2); reply 0x06 SENT, later 0x8B tagged with that node's prefix, only if it allows it |
+| 0x14 | CMD_GET_BATT_AND_STORAGE | reply 0x0C `[battery mV u16][storage used KB u32][total KB u32]` |
 | 0x10 / 0x11 | DM / channel message (v3) | stored in `messages` |
 
 Self-info bytes 44-47 are multi_acks, advert_loc_policy, telemetry, manual_add (verified by
@@ -84,8 +87,43 @@ hash. Reports show ambiguous hops as `NameA|NameB` and unknown ones as `#3f`.
 | `outbox` | messages sent from the web page: text, destination, status, attempts, route, round-trip time, error |
 | `sessions` | web logins: SHA-256 of the session token (never the token), expiry, must-change flag |
 | `meta` | home location, this node's identity and radio settings |
+| `telemetry` | sensor readings, one row per value: time, node (key prefix), LPP channel, metric, unit, value |
+| `telemetry_watch` | other nodes chosen for logging: key, when added, by whom, interval (1 h), last request |
 
 An older advert (lower timestamp) never overwrites a newer name or location.
+
+## Telemetry
+
+Every 10 minutes (first one a minute after the listener starts) the logger asks the radio for
+its own sensors (0x27) and then for storage use (0x14). This goes over the existing link, so it
+uses no radio airtime and does not need the app's "Allow Telemetry Requests" setting, which only
+covers requests from other nodes. The answer is CayenneLPP (`[channel][type][value]...`, values
+big-endian; sizes, scales and signedness from the ElectronicCats CayenneLPP 1.6.1 library that
+MeshCore v1.18 builds with; voltage and current are signed there, despite the header comments).
+MeshCore puts the battery voltage and chip temperature on channel 1 and attached sensors on 2+.
+**GPS entries are never stored**, so the radio's position is not logged this way.
+
+The Telemetry tab (no login needed to view) shows the latest values, one chart per measurement
+over 1 hour to all time (long ranges are averaged so each chart has at most 300 points; gaps
+in the readings break the line), and the newest 30 readings. Logged in, "Read now" takes a
+reading straight away (at most one every 30 s). Battery charge is an estimate from the voltage
+of a single lithium cell.
+
+### Other nodes' telemetry (only on purpose)
+
+From a node's card ("…", then Telemetry), a logged-in user can **Request telemetry**: a one-off
+question whose answer is shown on the card and **not stored**. **Log every hour** adds the node
+to `telemetry_watch`; from then on the listener asks it every hour and stores the answers, and
+the node appears in the Telemetry tab's "Show" list (also reachable as `#telemetry/<prefix>`).
+Starting to log keeps the answer just shown if it is under an hour old. **Stop logging** stops
+the requests and keeps the history. An answer nobody asked for is ignored.
+
+Who answers (MeshCore v1.18 source): companions only if their owner set "Allow Telemetry
+Requests" to Yes (or gave our node permission); repeaters and room servers only to a client
+logged in to them (a guest gets battery and chip temperature only), which this app does not do
+yet. The node must be in the radio's contact list. One awaited request (trace, route search or
+telemetry) is in flight at a time, because the firmware tracks one pending request. Page
+requests: one every 10 s, 30 per hour; the hourly logged requests are not counted.
 
 ## Web map
 

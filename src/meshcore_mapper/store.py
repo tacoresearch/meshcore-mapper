@@ -124,7 +124,7 @@ CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
 -- Requests from the web page for the listener to run against the radio (e.g. read contacts).
 CREATE TABLE IF NOT EXISTS radio_jobs (
     id          INTEGER PRIMARY KEY,
-    kind        TEXT NOT NULL,          -- 'import_contacts'
+    kind        TEXT NOT NULL,          -- 'import_contacts', 'trace', 'discover', 'advert'
     status      TEXT NOT NULL DEFAULT 'queued',  -- queued -> running -> done | failed
     created_at  REAL NOT NULL,
     started_at  REAL,
@@ -132,6 +132,30 @@ CREATE TABLE IF NOT EXISTS radio_jobs (
     result      TEXT,                   -- JSON summary
     error       TEXT,
     client      TEXT
+);
+
+-- Sensor readings (CayenneLPP from the radio) plus storage use, one row per value.
+-- node = first 12 hex of the reporting node's key; channel 0 = values the logger derives
+-- itself (storage), channel 1 = the radio (battery, chip temperature), 2+ = attached sensors.
+CREATE TABLE IF NOT EXISTS telemetry (
+    id       INTEGER PRIMARY KEY,
+    at       REAL NOT NULL,
+    node     TEXT NOT NULL,
+    channel  INTEGER NOT NULL,
+    metric   TEXT NOT NULL,
+    unit     TEXT,
+    value    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS telemetry_node_at ON telemetry(node, at);
+
+-- Other nodes whose telemetry is logged, chosen on purpose from the map ("Log"). Nothing is
+-- logged for a node that is not in this table; a one-off request only shows its answer.
+CREATE TABLE IF NOT EXISTS telemetry_watch (
+    node             TEXT PRIMARY KEY,   -- full public key
+    added_at         REAL NOT NULL,
+    client           TEXT,
+    interval_s       INTEGER NOT NULL DEFAULT 3600,
+    last_request_at  REAL
 );
 """
 
@@ -201,6 +225,17 @@ class Store:
         self.db.close()
 
     # meta -----------------------------------------------------------------
+    def watched(self, pubkey: str) -> bool:
+        return self.db.execute("SELECT 1 FROM telemetry_watch WHERE node = ?", (pubkey,)).fetchone() is not None
+
+    def record_telemetry(self, node: str, readings, at: float) -> int:
+        """readings: (channel, metric, unit, value) tuples. Returns how many were stored."""
+        rows = [(at, node, ch, metric, unit, value) for ch, metric, unit, value in readings]
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO telemetry(at, node, channel, metric, unit, value) VALUES (?, ?, ?, ?, ?, ?)", rows)
+        return len(rows)
+
     def set_meta(self, key: str, value: str) -> None:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))

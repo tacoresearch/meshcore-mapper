@@ -141,6 +141,7 @@ def test_dm_retries_then_fails(tmp_path):
     clock = Clock()
     sent = []
     h = Handler(store, send=sent.append, now=clock)
+    h.next_telemetry = float("inf")  # this test reads the last frame sent; keep sensor polls out of it
     store.queue_message("dm", "anyone?", dest=ZP69)
     for attempt in range(MAX_DM_ATTEMPTS):
         clock.t += 2

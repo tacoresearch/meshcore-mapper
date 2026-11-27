@@ -167,3 +167,16 @@ def test_message_hops_decode_hash_size(tmp_path):
     store.db.execute("INSERT INTO messages(received_at, kind, channel_idx, sender_ts, hops, text) VALUES (1, 'channel', 0, 1, 69, 'X: old')")
     store.db.commit()
     assert web.chat_thread(store, channel=0)["messages"][0]["hops"] == 5
+
+
+def test_senders_link_to_nodes(tmp_path):
+    store = build(tmp_path)
+    Handler(store).handle(chan_msg(0, "Stranger: who is out there?"), at=20)
+    t = web.chat_thread(store, channel=0)
+    by = {m["sender"]: m["node"] for m in t["messages"]}
+    assert by["ZP69"]["key"].startswith("930d693c1a35") and by["ZP69"]["matches"] == 1
+    assert by["ZP69"]["heard_live"] is True
+    assert by["Stranger"] is None and by[None] is None  # no node by that name; no name at all
+    t = web.chat_thread(store, dm="930d693c1a35")
+    assert t["node"]["key"].startswith("930d693c1a35") and t["messages"][0]["node"] == t["node"]
+    assert web.chat_thread(store, dm="aabbccddeeff")["node"] is None

@@ -1,52 +1,42 @@
 # meshcore-mapper
 
-Logs everything a USB-connected MeshCore companion node hears, so you can see how far the
-mesh reaches and which repeaters get it there. There is no limit on node count (the radio's
-own contact list stops at 350).
+An alternative to the MeshCore app. It runs as a small web server and you use it in your
+browser, still through your own companion radio over Bluetooth or USB. Because it runs on a
+computer, it isn't stuck at the radio's 350-node limit: it keeps every node it hears.
 
-Each flood advert carries the list of repeaters it passed through, so every advert heard is a
-recorded route from that node to you.
+Install it one of two ways, then pair your radio.
 
-## Use
+## 1. Install (pick one)
 
-**Map: http://10.10.10.133/** (from the LAN). Nodes, the routes they were heard over, and
-the furthest-reach list. The **Chat** tab lists every known channel and direct-message
-conversation. Viewing is open; **Log in** (top right) to send messages and reply. The first
-login uses the default password `meshcore-mapper` and must change it.
-
-Command line, inside the container:
+**Proxmox:** in the host's Shell, paste:
 
 ```bash
-mesh summary                 # what has been collected
-mesh reach                   # furthest nodes by distance
-mesh reach --by hops         # furthest by hop count
-mesh reach --type repeater   # edge of the repeater network
-mesh paths NAME              # every route seen to one node
-journalctl -u meshcore-mapper -f
-mesh-backup                  # back up now (also runs daily)
-mesh-restore FILE            # restore a backup
-mesh reset-password          # forgot the web password: back to the default, change at next login
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/main/proxmox.sh)"
 ```
 
-Currently running in Proxmox container 100 on eliteboard (10.10.10.122). Open it with `pct enter 100`.
+It makes a VM and passes your Bluetooth dongle (or USB radio) through. Then open the VM's
+Console, log in as `debian`, and do the next step.
 
-## Install
-
-Debian/Ubuntu (machine, VM or LXC container), as root, from the repo folder:
+**Debian PC or VM:** paste:
 
 ```bash
-deploy/deploy.sh --home LAT,LON
+curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/main/install.sh | sudo bash
 ```
 
-Installs everything (logger, map, ~950 MB basemap, daily backups), then checks it all works.
-Safe to re-run to update. `deploy/deploy.sh --help` for options, e.g. `--restore FILE` to move
-an existing database onto a new machine.
+## 2. Pair your radio
 
-On a development machine: `pip install -e .[test]`, `pytest`, `meshcore-mapper listen --port COM3`.
+The installer asks **Bluetooth or USB**. For Bluetooth it scans, you pick your radio and type
+its PIN (default `123456`). Close the MeshCore phone app first: the radio talks to one device
+at a time.
 
-## Documentation
+## 3. Open it
 
-- [How it works](documentation/how-it-works.md): protocol, packet format, database, map API
-- [Deployment](documentation/deployment.md): the eliteboard container, web map, updates, rebuilding
-- [Daily logs](documentation/log/): everything done, including mistakes
-- [Publishing](documentation/publishing.md): what to remove before making the repo public, and the check script
+Go to the address it prints, e.g. `http://192.168.1.50/`. Log in with `meshcore-mapper` and
+pick a new password.
+
+To update or change radios, run the install line again.
+
+---
+
+More: [how it works](documentation/how-it-works.md), [Bluetooth notes](documentation/bluetooth.md),
+[deployment](documentation/deployment.md).

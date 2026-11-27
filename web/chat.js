@@ -2,7 +2,7 @@
 //
 // URL hash keeps the selection: #chat, #chat/ch/<idx>, #chat/dm/<12-hex sender prefix>.
 
-import { auth, onAuthChange, openLoginDialog, post, refreshAuth } from './auth.js';
+import { auth, fullyLoggedIn, onAuthChange, openLoginDialog, post, refreshAuth } from './auth.js';
 
 const REFRESH_MS = 20_000;
 const FAST_MS = 2_000; // while one of our messages is still on its way
@@ -75,9 +75,12 @@ async function loadList() {
     .join('');
 
   $('#chat-list').innerHTML =
+    `<div id="advert-bar"></div>` +
     `<h3>Channels</h3>${chans || '<p class="hint muted">No channels configured on the radio.</p>'}` +
-    (locked ? `<h3>Heard, not readable</h3><p class="hint muted">Other channels on the air. Adding their key to the radio would make them readable.</p>${locked}` : '') +
-    `<h3>Direct messages</h3>${dms || '<p class="hint muted">No direct messages to this node yet.</p>'}`;
+    `<h3>Direct messages</h3>${dms || '<p class="hint muted">No direct messages to this node yet.</p>'}` +
+    (locked ? `<h3>Heard, not readable</h3><p class="hint muted">Other channels on the air. Adding their key to the radio would make them readable.</p>${locked}` : '');
+
+  renderAdvert();
 
   // Nothing chosen yet: open the busiest channel, else the latest DM.
   // (replaceState does not fire hashchange; the caller loads the thread next.)
@@ -116,7 +119,7 @@ async function loadThread() {
   thread = t;
   $('#chat-title').innerHTML =
     `<a href="#chat" class="back only-phone" aria-label="Back to conversations">←</a><span>` +
-    (t.kind === 'channel' ? `# ${esc(t.title)}` : esc(t.title)) + '</span>' +
+    (t.kind === 'channel' ? `# ${esc(t.title)}` : `<button class="who-link" data-who="title">${esc(t.title)}</button>`) + '</span>' +
     `<span class="sub">${t.kind === 'channel' ? 'channel' : 'direct messages'} · ${t.messages.length} message${t.messages.length === 1 ? '' : 's'}</span>`;
 
   let lastDay = '';
@@ -129,13 +132,16 @@ async function loadThread() {
           lastDay = day;
           if (m.mine) return sep + mineBubble(m, when, t.kind);
           const who = m.sender ?? 'unknown sender';
+          const i = t.messages.indexOf(m);
           const meta = [timeFmt.format(when), m.snr != null ? `SNR ${m.snr}` : null, m.hops >= 0 ? (m.hops === 0 ? 'direct' : `${m.hops} hop${m.hops === 1 ? '' : 's'}`) : null]
             .filter(Boolean)
             .join(' · ');
           return (
             sep +
-            `<div class="bubble"><div class="who" style="color:${senderColor(who)}">${esc(who)}</div>` +
-            `<div class="text">${esc(m.text)}</div><div class="meta">${esc(meta)}</div></div>`
+            `<div class="msg-in"><div class="bubble">${whoHtml(m, who, i)}` +
+            `<div class="text">${esc(m.text)}</div><div class="meta">${esc(meta)}</div></div>` +
+            (m.sender ? `<button class="reply" data-reply="${i}" title="Reply to ${esc(m.sender)}" aria-label="Reply to ${esc(m.sender)}">${REPLY_ICON}</button>` : '') +
+            '</div>'
           );
         })
         .join('')
@@ -146,6 +152,97 @@ async function loadThread() {
   if (!same || atBottom) box.scrollTop = box.scrollHeight;
   schedule(t.pending ? FAST_MS : REFRESH_MS);
 }
+
+// ------------------------------------------------------------------ sender names
+// Each name links to its node: on the map when it has a location, otherwise a card with what is
+// known. Channel messages carry only a name, so the server matches it to the node heard most
+// recently under that name.
+
+function whoHtml(m, who, i) {
+  const style = `color:${senderColor(who)}`;
+  if (!m.sender) return `<div class="who" style="${style}">${esc(who)}</div>`;
+  const n = m.node;
+  const tip = !n ? 'Not on the map: tap for details'
+    : n.located ? `Show ${who} on the map${n.matches > 1 ? ` (${n.matches} nodes use this name; the most recently heard one)` : ''}`
+    : 'Location unknown: tap for details';
+  return `<div class="who"><button class="who-link" data-who="${i}" style="${style}" title="${esc(tip)}">${esc(who)}${
+    n && n.located ? '' : ' <span class="who-noloc" aria-hidden="true">?</span>'}</button></div>`;
+}
+
+const TYPE_NAMES = { chat: 'companion', repeater: 'repeater', room: 'room server', sensor: 'sensor' };
+
+function showSender(name, node) {
+  if (node && node.located) {
+    location.hash = `#map/node/${node.key}`;
+    return;
+  }
+  const mine = (thread?.messages || []).filter((m) => !m.mine && (thread.kind === 'dm' || m.sender === name));
+  const last = mine[mine.length - 1];
+  const rows = [];
+  if (node) {
+    rows.push(['Type', TYPE_NAMES[node.type] || node.type]);
+    rows.push(['Key', `${node.key.slice(0, 12)}…`]);
+    const when = ago(node.last_heard);
+    rows.push([node.heard_live ? 'Last heard' : 'Last advert', `${when === 'now' ? 'just now' : `${when} ago`}${node.heard_live ? '' : ' (contact list)'}`]);
+    if (node.matches > 1) rows.push(['Name', `used by ${node.matches} nodes; this is the most recently heard`]);
+  } else if (thread?.kind === 'dm' && thread.prefix) {
+    rows.push(['Key', `starts with ${thread.prefix}`]);
+  }
+  rows.push([thread?.kind === 'dm' ? 'Messages' : 'Messages here', String(mine.length)]);
+  if (last) {
+    rows.push(['Last message', new Date(last.received_at * 1000).toLocaleString()]);
+    const sig = [last.snr != null ? `SNR ${last.snr}` : null, last.hops >= 0 ? (last.hops === 0 ? 'direct' : `${last.hops} hop${last.hops === 1 ? '' : 's'}`) : null].filter(Boolean).join(' · ');
+    if (sig) rows.push(['Heard', sig]);
+  }
+  const note = node
+    ? 'Location unknown: this node has not shared its position, so it is not drawn on the map.'
+    : "Not on the map: no advert from this name has been heard and it is not in the radio's contact list, so its location is unknown. It will appear once its advert is heard.";
+  const dlg = $('#dlg-sender');
+  dlg.querySelector('.sender-body').innerHTML =
+    `<h2>${esc(name)}</h2><p class="small muted">📍 ${esc(note)}</p>` +
+    `<dl class="sender-facts">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`;
+  const link = $('#sender-list');
+  link.hidden = !node;
+  if (node) link.href = `#map/node/${node.key}`;
+  dlg.showModal();
+}
+
+$('#sender-list').addEventListener('click', () => $('#dlg-sender').close());
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('.who-link[data-who]');
+  if (!b || !thread) return;
+  if (b.dataset.who === 'title') return showSender(thread.title, thread.node);
+  const m = thread.messages[Number(b.dataset.who)];
+  if (m) showSender(m.sender, m.node);
+});
+
+// ------------------------------------------------------------------ reply
+// The reply arrow beside a message. In a channel it starts the message with "@[Name] ", the
+// mention format MeshCore apps use; in a DM the box is already addressed, so it just opens it.
+const REPLY_ICON =
+  '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M9 6 L4 11 L9 16 M4 11 H14 A6 6 0 0 1 20 17 V19" ' +
+  'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function reply(m) {
+  const form = $('#compose form');
+  if (!form) return openLoginDialog(); // read-only until logged in
+  const box = form.text;
+  if (thread?.kind === 'channel') {
+    const rest = box.value.replace(/^@\[[^\]]*\]\s*/, ''); // replying to someone else replaces the mention
+    box.value = `@[${m.sender}] ${rest}`;
+  }
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  updateCounter();
+}
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('.reply[data-reply]');
+  if (!b || !thread) return;
+  const m = thread.messages[Number(b.dataset.reply)];
+  if (m) reply(m);
+});
 
 // ------------------------------------------------------------------ sent messages
 
@@ -281,4 +378,60 @@ export function onChatHashChange() {
   refresh();
 }
 
-onAuthChange(() => renderCompose());
+onAuthChange(() => { renderCompose(); renderAdvert(); });
+
+// ------------------------------------------------------------------ advert
+// "Advert" announces this node, like the phone app's button: zero hop reaches only radios in
+// direct range; flood is passed on by every repeater, so the whole mesh hears it (and it costs
+// everyone airtime, so the server allows one every 5 minutes).
+const advert = { choosing: false, busy: false, msg: '', error: false };
+
+function renderAdvert() {
+  const bar = $('#advert-bar');
+  if (!bar) return;
+  if (!fullyLoggedIn()) {
+    bar.innerHTML = '';
+    return;
+  }
+  const status = advert.msg ? `<p class="small ${advert.error ? 'error-text' : 'muted'}">${esc(advert.msg)}</p>` : '';
+  bar.innerHTML = advert.choosing
+    ? `<p class="small muted">Announce this node to:</p>
+       <div class="advert-choices">
+         <button class="btn" data-advert="zero" title="Only radios in direct range hear it">Zero hop<span>nearby only</span></button>
+         <button class="btn" data-advert="flood" title="Every repeater passes it on">Flood<span>whole network</span></button>
+         <button class="btn" data-advert="cancel">Cancel</button>
+       </div>${status}`
+    : `<button class="btn" data-advert="open" ${advert.busy ? 'disabled' : ''}>${advert.busy ? 'Sending advert…' : 'Send advert'}</button>${status}`;
+}
+
+async function sendAdvert(flood) {
+  Object.assign(advert, { choosing: false, busy: true, msg: '', error: false });
+  renderAdvert();
+  try {
+    const r = await post('api/radio/advert', { flood });
+    let j = { status: 'queued' };
+    for (let i = 0; i < 20 && (j.status === 'queued' || j.status === 'running'); i++) {
+      await new Promise((res) => setTimeout(res, 1000));
+      const res = await fetch(`api/radio/job?id=${r.id}`);
+      if (res.ok) j = await res.json();
+    }
+    const what = flood ? 'Flood advert' : 'Zero-hop advert';
+    if (j.status === 'done') Object.assign(advert, { msg: `✓ ${what} sent ${new Date().toLocaleTimeString()}` });
+    else if (j.status === 'failed') Object.assign(advert, { msg: `✗ ${what} failed: ${j.error}`, error: true });
+    else Object.assign(advert, { msg: `${what} is queued; the radio is busy.` });
+  } catch (e) {
+    Object.assign(advert, { msg: `✗ ${e.message}`, error: true });
+  }
+  advert.busy = false;
+  renderAdvert();
+}
+
+$('#chat-list').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-advert]');
+  if (!b) return;
+  const a = b.dataset.advert;
+  if (a === 'open') Object.assign(advert, { choosing: true, msg: '', error: false });
+  else if (a === 'cancel') advert.choosing = false;
+  else return sendAdvert(a === 'flood');
+  renderAdvert();
+});
