@@ -27,3 +27,6 @@ tiles/
 # Local, never committed: site-specific notes and the pre-publish search list
 *.local.md
 .publish-check.local
+
+# Daily working notes: kept locally, not published
+documentation/log/

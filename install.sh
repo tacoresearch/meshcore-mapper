@@ -41,12 +41,14 @@ fi
 bluetooth_radio() {
     systemd-detect-virt --container --quiet 2>/dev/null \
         && die "Bluetooth does not work inside a container (LXC). Use a VM or a real PC."
+    # Check for an adapter first: without one, bluetoothd does not start and bluetoothctl waits forever.
+    compgen -G '/sys/class/bluetooth/hci*' >/dev/null \
+        || die "no Bluetooth adapter found. Plug in a USB Bluetooth dongle (in Proxmox: pass it through to the VM)."
     say "Installing Bluetooth"
     apt-get install -y -q bluez >/dev/null
     systemctl enable -q --now bluetooth
     sleep 2
-    bluetoothctl list | grep -q Controller \
-        || die "no Bluetooth adapter found. Plug in a USB Bluetooth dongle (in Proxmox: pass it through to the VM)."
+    timeout 10 bluetoothctl list | grep -q Controller || die "the Bluetooth service did not start (systemctl status bluetooth)"
     # The logger may hold a radio; a connected radio does not advertise, so let it go while scanning.
     systemctl stop meshcore-mapper 2>/dev/null || true
 
@@ -68,13 +70,13 @@ bluetooth_radio() {
         local pin; pin="$(ask "PIN shown on the radio (MeshCore default 123456): ")"; pin="${pin:-123456}"
         say "Pairing"
         { echo "agent KeyboardOnly"; echo "default-agent"; sleep 1; echo "pair $MAC"; sleep 6
-          echo "$pin"; sleep 6; echo "quit"; } | bluetoothctl >/dev/null 2>&1 || true
+          echo "$pin"; sleep 6; echo "quit"; } | timeout 30 bluetoothctl >/dev/null 2>&1 || true
         bluetoothctl info "$MAC" | grep -q 'Paired: yes' || die "pairing failed. Pair by hand: bluetoothctl, then
      agent KeyboardOnly / default-agent / pair $MAC / (type the PIN) / trust $MAC / disconnect $MAC
    and run this installer again."
     fi
-    bluetoothctl trust "$MAC" >/dev/null
-    bluetoothctl disconnect "$MAC" >/dev/null 2>&1 || true
+    timeout 10 bluetoothctl trust "$MAC" >/dev/null || true
+    timeout 10 bluetoothctl disconnect "$MAC" >/dev/null 2>&1 || true
     PORT="ble:$MAC"
 }
 

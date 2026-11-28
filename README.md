@@ -4,6 +4,8 @@ An alternative to the MeshCore app. It runs as a small web server and you use it
 browser, still through your own companion radio over Bluetooth or USB. Because it runs on a
 computer, it isn't stuck at the radio's 350-node limit: it keeps every node it hears.
 
+![meshcore-mapper in the browser](documentation/artifacts/Screenshot.png)
+
 Install it one of two ways, then pair your radio.
 
 ## 1. Install (pick one)
