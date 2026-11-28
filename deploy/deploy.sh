@@ -7,7 +7,8 @@
 #
 # Options:
 #   --home LAT,LON       listening location, for distances (can also be set later: mesh set-home)
-#   --port DEVICE        radio serial device (default: the current one, else auto-detect, see
+#   --map-radius MI      download the basemap for MI miles around --home (default 250, about 1 GB)
+#   --port DEVICE       radio serial device (default: the current one, else auto-detect, see
 #                        below), or ble:AA:BB:CC:DD:EE:FF for a radio over Bluetooth (pair it
 #                        first, see documentation/bluetooth.md; needs a VM or bare metal, not a
 #                        container)
@@ -26,10 +27,11 @@
 #
 # Installs (apt): build-essential pkg-config libdbus-1-dev curl rsync, plus bluez
 # for a Bluetooth radio. Downloads: Rust (rustup), crates from crates.io, wasm-bindgen-cli, and
-# the basemap (~950 MB) unless --tiles-from/--skip-tiles.
+# the basemap (about 1 GB for 250 miles) unless --tiles-from/--skip-tiles.
 set -euo pipefail
 
 HOME_LL=""
+MAP_RADIUS=250
 PORT=""
 MAP=yes
 TILES_FROM=""
@@ -41,12 +43,13 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --home) HOME_LL="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
+        --map-radius) MAP_RADIUS="$2"; shift 2 ;;
         --no-map) MAP=no; shift ;;
         --tiles-from) TILES_FROM="$2"; shift 2 ;;
         --skip-tiles) SKIP_TILES=yes; shift ;;
         --backup-keep) BACKUP_KEEP="$2"; shift 2 ;;
         --restore) RESTORE="$2"; shift 2 ;;
-        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -59,7 +62,10 @@ command -v apt-get >/dev/null || die "needs a Debian/Ubuntu system (apt-get not 
 command -v systemctl >/dev/null || die "needs systemd"
 if [[ -n "$HOME_LL" ]]; then
     [[ "$HOME_LL" =~ ^-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?$ ]] || die "--home must look like 41.68,-72.94"
+    awk -F, '{ exit !($1 >= -90 && $1 <= 90 && $2 >= -180 && $2 <= 180) }' <<<"$HOME_LL" \
+        || die "--home out of range: latitude is -90..90, longitude -180..180 (e.g. 41.68,-72.94)"
 fi
+[[ "$MAP_RADIUS" =~ ^[0-9]+$ && $MAP_RADIUS -ge 10 ]] || die "--map-radius must be a number of miles, 10 or more"
 [[ "$BACKUP_KEEP" =~ ^[0-9]+$ ]] || die "--backup-keep must be a number"
 [[ -z "$TILES_FROM" || -f "$TILES_FROM/basemap.pmtiles" ]] || die "--tiles-from: no basemap.pmtiles in $TILES_FROM"
 [[ -z "$RESTORE" || -f "$RESTORE" ]] || die "--restore: file not found: $RESTORE"
@@ -245,8 +251,20 @@ if [[ $MAP == yes ]]; then
     elif [[ $SKIP_TILES == yes ]]; then
         say "Skipping basemap (--skip-tiles). Later: OUT=$TILES $OPT/deploy/fetch-tiles.sh"
     else
-        say "Downloading basemap (~950 MB)"
-        OUT="$TILES" bash "$REPO/deploy/fetch-tiles.sh"
+        if [[ -n "$HOME_LL" ]]; then
+            # Box of MAP_RADIUS miles around home (69 miles per degree of latitude).
+            BBOX="$(awk -F, -v r="$MAP_RADIUS" '{
+                la = $1; lo = $2; dla = r / 69; c = cos(la * 3.14159265 / 180); if (c < 0.05) c = 0.05
+                dlo = r / (69 * c); if (dlo > 180) dlo = 180
+                s = la - dla; n = la + dla; w = lo - dlo; e = lo + dlo
+                if (s < -85) s = -85; if (n > 85) n = 85; if (w < -180) w = -180; if (e > 180) e = 180
+                printf "%.2f,%.2f,%.2f,%.2f", w, s, e, n }' <<<"$HOME_LL")"
+            say "Downloading the basemap for $MAP_RADIUS miles around $HOME_LL"
+            OUT="$TILES" BBOX="$BBOX" bash "$REPO/deploy/fetch-tiles.sh"
+        else
+            say "Downloading the default basemap (no --home given: New Jersey to southern Quebec)"
+            OUT="$TILES" bash "$REPO/deploy/fetch-tiles.sh"
+        fi
     fi
     [[ -d "$TILES" ]] && chmod -R a+rX "$TILES"
 fi
@@ -257,7 +275,7 @@ if [[ -n "$RESTORE" ]]; then
     /usr/local/bin/mesh-restore "$RESTORE" --yes
 fi
 if [[ -n "$HOME_LL" ]]; then
-    /usr/local/bin/mesh set-home "${HOME_LL%,*}" "${HOME_LL#*,}" 2>/dev/null
+    /usr/local/bin/mesh set-home "${HOME_LL%,*}" "${HOME_LL#*,}" >/dev/null
 fi
 
 # ---------------------------------------------------------------- smoke test

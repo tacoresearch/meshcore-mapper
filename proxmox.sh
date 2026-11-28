@@ -19,7 +19,11 @@ ask() { local a; read -r -p "$1" a </dev/tty || a=""; printf '%s' "$a"; }
 command -v qm >/dev/null || die "qm not found: run this on a Proxmox VE host"
 
 # ---------------------------------------------------------------- questions
-ID="$(pvesh get /cluster/nextid)"
+DEF_ID="$(pvesh get /cluster/nextid)"
+ID="$(ask "VM ID [$DEF_ID]: ")"; ID="${ID:-$DEF_ID}"
+[[ "$ID" =~ ^[0-9]+$ && $ID -ge 100 ]] || die "VM ID must be a number, 100 or more"
+qm status "$ID" &>/dev/null && die "VM ID $ID is already in use"
+pct status "$ID" &>/dev/null && die "ID $ID is already used by a container"
 STORAGES="$(pvesm status -content images | awk 'NR>1 && $3=="active" {print $1}')"
 [[ -n "$STORAGES" ]] || die "no active storage for VM disks"
 DEF_ST="$(head -1 <<<"$STORAGES")"

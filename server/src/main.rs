@@ -308,6 +308,10 @@ fn real_main(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::SetHome { lat, lon } => {
+            if !report::valid_lat_lon(lat, lon) {
+                eprintln!("error: latitude must be -90..90 and longitude -180..180 (e.g. 41.68 -72.94)");
+                return Ok(ExitCode::from(2));
+            }
             let store = Store::open(&cli.db)?;
             let v = format!("{},{}", pyfmt::float_repr(lat), pyfmt::float_repr(lon));
             store.set_meta("home", &v)?;

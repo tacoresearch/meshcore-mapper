@@ -101,8 +101,24 @@ esac
 ARGS=()
 [[ -n "${PORT:-}" ]] && ARGS+=(--port "$PORT")
 if [[ ! -f /var/lib/meshcore-mapper/mesh.db ]]; then
-    LL="$(ask "Your location for distances, as LAT,LON (Enter to skip): ")"
-    [[ -n "$LL" ]] && ARGS+=(--home "${LL// /}")
+    echo
+    echo "   Where is the radio? The map is downloaded for the area around this spot, the map"
+    echo "   opens centered on it, and distances to other nodes are measured from it."
+    echo "   Get it from Google Maps: right-click your spot, click the numbers to copy them."
+    while :; do
+        LL="$(ask "Location as LAT,LON, e.g. 41.6735,-72.9448 (Enter to skip): ")"; LL="${LL// /}"
+        [[ -z "$LL" ]] && break
+        if [[ "$LL" =~ ^-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?$ ]] \
+            && awk -F, '{ exit !($1 >= -90 && $1 <= 90 && $2 >= -180 && $2 <= 180) }' <<<"$LL"; then
+            ARGS+=(--home "$LL"); break
+        fi
+        echo "   That doesn't look like a location: latitude is -90 to 90, longitude -180 to 180."
+    done
+    if [[ -n "$LL" ]]; then
+        R="$(ask "Download the map for how many miles around it? [250, about 1 GB] ")"; R="${R:-250}"
+        [[ "$R" =~ ^[0-9]+$ && $R -ge 10 ]] || { echo "   Using 250."; R=250; }
+        ARGS+=(--map-radius "$R")
+    fi
 fi
-say "Building and installing (the first time compiles the program and downloads a ~950 MB map: 10-30 minutes)"
+say "Building and installing (the first time compiles the program and downloads the map: 10-30 minutes)"
 bash "$SRC/deploy/deploy.sh" "${ARGS[@]}"

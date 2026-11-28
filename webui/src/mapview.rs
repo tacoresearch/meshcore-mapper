@@ -1201,14 +1201,12 @@ async fn refresh(first: bool) -> Result<(), String> {
         select_bg(sel.key, SelectOpts { keep_route: true, ..Default::default() });
     }
     if first {
-        let mut pts = pts;
-        if let Some(h) = &home {
-            pts.push((h.lon, h.lat));
-        }
-        if pts.len() > 1 {
-            fit(&pts, json!({ "padding": 60, "maxZoom": 11, "duration": 0 }));
-        } else if let Some(h) = home {
+        // Open on the radio's location: the downloaded basemap is centered there, and a few
+        // far-away nodes (from the radio's contact list) would otherwise zoom out to a continent.
+        if let Some(h) = home {
             with_map(|m| m.jump_to(&to_js(&json!({ "center": [h.lon, h.lat], "zoom": 8 }))));
+        } else if pts.len() > 1 {
+            fit(&pts, json!({ "padding": 60, "maxZoom": 11, "duration": 0 }));
         }
     }
     Ok(())

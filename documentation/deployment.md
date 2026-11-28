@@ -11,7 +11,7 @@ The quick way is in the [README](../README.md): `proxmox.sh` on a Proxmox host m
 | Program | `/opt/meshcore-mapper/bin/meshcore-mapper` (one binary: logger, web app, API, tiles) |
 | Web app | `/opt/meshcore-mapper/web/` (built from `webui/`) |
 | Database | `/var/lib/meshcore-mapper/mesh.db` (SQLite) |
-| Basemap | `/var/lib/meshcore-mapper/tiles/` (`basemap.pmtiles`, `fonts/`, `sprites/`, ~950 MB) |
+| Basemap | `/var/lib/meshcore-mapper/tiles/` (`basemap.pmtiles`, `fonts/`, `sprites/`, about 1 GB for 250 miles around home) |
 | Backups | `/var/lib/meshcore-mapper/backups/` |
 | Services | `meshcore-mapper` (as user `meshcore`, serves port 80 itself), `meshcore-mapper-backup.timer` (daily) |
 | Commands | `mesh` (the CLI as the service user), `mesh-backup`, `mesh-restore`, `meshcore-mapper` |
@@ -26,7 +26,8 @@ Run as root from a checkout. Safe to re-run: it rebuilds, keeps the database, ti
 radio already set (unless `--port` says otherwise).
 
 ```bash
-deploy/deploy.sh --home 41.68,-72.94               # USB radio, location for distances
+deploy/deploy.sh --home 41.68,-72.94               # USB radio; map for 250 miles around home
+deploy/deploy.sh --home 41.68,-72.94 --map-radius 100   # smaller map download
 deploy/deploy.sh --port ble:AA:BB:CC:DD:EE:FF      # Bluetooth radio (pair it first, see bluetooth.md)
 deploy/deploy.sh --tiles-from /path/to/tiles       # copy the basemap instead of downloading
 deploy/deploy.sh --restore mesh-<UTC>.db.gz        # move a database over from another machine

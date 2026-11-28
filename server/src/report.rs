@@ -19,6 +19,10 @@ fn parse_py_float(s: &str) -> Option<f64> {
     }
 }
 
+pub fn valid_lat_lon(lat: f64, lon: f64) -> bool {
+    (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+}
+
 pub fn get_home(store: &Store) -> Result<Option<(f64, f64)>> {
     if let Some(home) = store.get_meta("home")? {
         if !home.is_empty() {
@@ -28,7 +32,11 @@ pub fn get_home(store: &Store) -> Result<Option<(f64, f64)>> {
             }
             let lat = parse_py_float(parts[0]).ok_or_else(|| anyhow!("could not convert string to float"))?;
             let lon = parse_py_float(parts[1]).ok_or_else(|| anyhow!("could not convert string to float"))?;
-            return Ok(Some((lat, lon)));
+            // An impossible location (a typo like -72944759) is ignored rather than
+            // stretching the map and every distance across the planet.
+            if valid_lat_lon(lat, lon) {
+                return Ok(Some((lat, lon)));
+            }
         }
     }
     if let Some(pubk) = store.get_meta("self_pubkey")? {
