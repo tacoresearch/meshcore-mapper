@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Restore the meshcore-mapper database from a backup made by mesh-backup.
+#
+#   mesh-restore /var/lib/meshcore-mapper/backups/mesh-20261126T130000Z.db.gz
+#   mesh-restore FILE --yes      # no confirmation prompt
+#
+# Steps: verify the backup -> stop the services -> save the current database as a
+# pre-restore-*.db.gz safety copy -> swap in the backup -> start the services -> verify.
+# If anything fails before the swap, the current database is left untouched and the
+# services are started again.
+set -euo pipefail
+
+DB="${MESHCORE_MAPPER_DB:-/var/lib/meshcore-mapper/mesh.db}"
+DIR="${BACKUP_DIR:-/var/lib/meshcore-mapper/backups}"
+APP="${MESHCORE_MAPPER_BIN:-/opt/meshcore-mapper/bin/meshcore-mapper}"
+SERVICES=(meshcore-mapper)
+
+FILE=""
+YES=no
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --yes|-y) YES=yes; shift ;;
+        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+        -*) echo "unknown option: $1" >&2; exit 2 ;;
+        *) FILE="$1"; shift ;;
+    esac
+done
+[[ -n "$FILE" ]] || { echo "usage: mesh-restore BACKUP_FILE [--yes]" >&2; exit 2; }
+[[ $EUID -eq 0 ]] || { echo "run as root (needs to stop and start services)" >&2; exit 1; }
+
+echo "checking backup $FILE"
+if ! NEW="$("$APP" verify "$FILE" 2>&1)"; then
+    echo "$NEW" >&2
+    echo "restore aborted: backup failed verification; nothing changed" >&2
+    exit 1
+fi
+echo "  backup : $NEW"
+if [[ -f "$DB" ]]; then
+    echo "  current: $("$APP" verify "$DB" 2>&1 || true)"
+else
+    echo "  current: (no database yet)"
+fi
+
+if [[ $YES != yes ]]; then
+    read -r -p "Replace the current database with this backup? [y/N] " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || { echo "cancelled; nothing changed"; exit 1; }
+fi
+
+SWAPPED=no
+cleanup() {
+    rm -f "$DB.restore-tmp"
+    if [[ $SWAPPED == no ]]; then
+        echo "restore did not complete; current database untouched. Starting services again." >&2
+    fi
+    systemctl start "${SERVICES[@]}" || true
+}
+trap cleanup EXIT
+
+echo "stopping ${SERVICES[*]}"
+systemctl stop "${SERVICES[@]}"
+
+if [[ -f "$DB" ]]; then
+    mkdir -p "$DIR"
+    SAFE="$DIR/pre-restore-$(date -u +%Y%m%dT%H%M%SZ).db.gz"
+    "$APP" --db "$DB" backup "$SAFE" >/dev/null 2>&1
+    chmod 640 "$SAFE"
+    id meshcore &>/dev/null && chown meshcore:meshcore "$SAFE"
+    echo "saved current database as $SAFE"
+fi
+
+# Unpack next to the live file (same filesystem, so the final move is atomic) and check it again.
+if [[ "$FILE" == *.gz ]]; then
+    gzip -dc -- "$FILE" > "$DB.restore-tmp"
+else
+    cp -- "$FILE" "$DB.restore-tmp"
+fi
+"$APP" verify "$DB.restore-tmp" >/dev/null 2>&1 || { echo "unpacked backup failed verification" >&2; exit 1; }
+
+# A WAL file left over from the old database must not be replayed into the restored one.
+rm -f -- "$DB-wal" "$DB-shm"
+mv -f -- "$DB.restore-tmp" "$DB"
+SWAPPED=yes
+id meshcore &>/dev/null && chown meshcore:meshcore "$DB"
+chmod 640 "$DB"
+
+trap - EXIT
+echo "starting ${SERVICES[*]}"
+systemctl start "${SERVICES[@]}"
+sleep 2
+for s in "${SERVICES[@]}"; do
+    printf '  %-22s %s\n' "$s" "$(systemctl is-active "$s" || true)"
+done
+echo "restored: $("$APP" verify "$DB" 2>&1)"

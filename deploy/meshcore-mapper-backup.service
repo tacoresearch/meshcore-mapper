@@ -1,0 +1,7 @@
+[Unit]
+Description=meshcore-mapper database backup
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/meshcore-mapper
+ExecStart=/usr/local/bin/mesh-backup

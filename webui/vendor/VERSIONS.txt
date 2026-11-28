@@ -1,0 +1,8 @@
+Downloaded 2026-11-26 from registry.npmjs.org, sha512 integrity verified against the registry.
+Versions: newest matching taco-analyzer's package.json ranges.
+  maplibre-gl          6.19.0  (^6.6.0)   BSD-3-Clause  dist/maplibre-gl.mjs, maplibre-gl-worker.mjs, maplibre-gl.css
+  pmtiles              4.5.0   (^4.5.0)   BSD-3-Clause  dist/pmtiles.js (global `pmtiles`)
+  @protomaps/basemaps  5.7.2   (^5.7.2)   BSD-3-Clause  dist/basemaps.js (global `basemaps`)
+
+pmtiles and @protomaps/basemaps ship no LICENSE file in their npm packages; their package.json
+declares BSD-3-Clause (Copyright Protomaps LLC). See https://github.com/protomaps.

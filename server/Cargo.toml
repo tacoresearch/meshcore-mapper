@@ -1,0 +1,48 @@
+[package]
+name = "meshcore-mapper"
+version = "0.2.0"
+edition = "2021"
+description = "Log a MeshCore mesh from a companion radio (USB or Bluetooth) and serve its map"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "meshcore-mapper"
+path = "src/main.rs"
+
+[lib]
+name = "meshcore_mapper"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+base64 = "0.22"
+btleplug = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+futures = "0.3"
+hex = "0.4"
+indexmap = "2"
+log = { version = "0.4", features = ["std"] }
+rand = "0.8"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+scrypt = { version = "0.11", default-features = false, features = ["std"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serialport = { version = "4", default-features = false }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-zstd", "set-header"] }
+uuid = "1"
+
+[dev-dependencies]
+ureq = { version = "2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
