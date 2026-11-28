@@ -1,0 +1,72 @@
+[package]
+name = "meshcore-webui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Browser UI of meshcore-mapper (Leptos, client-side rendering, compiled to WebAssembly)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Every version is pinned exactly. wasm-bindgen must match the wasm-bindgen CLI that build.sh
+# uses (build.sh reads the version from Cargo.lock and checks it).
+[dependencies]
+leptos = { version = "=0.8.23", features = ["csr"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+console_error_panic_hook = "=0.1.7"
+
+[dependencies.web-sys]
+version = "=0.3.107"
+features = [
+  "CanvasRenderingContext2d",
+  "CssStyleDeclaration",
+  "Document",
+  "DomRect",
+  "Element",
+  "Event",
+  "EventTarget",
+  "FocusEvent",
+  "HashChangeEvent",
+  "Headers",
+  "History",
+  "HtmlAnchorElement",
+  "HtmlButtonElement",
+  "HtmlCanvasElement",
+  "HtmlDialogElement",
+  "HtmlElement",
+  "HtmlFormElement",
+  "HtmlInputElement",
+  "HtmlSelectElement",
+  "HtmlTextAreaElement",
+  "ImageData",
+  "KeyboardEvent",
+  "Location",
+  "MediaQueryList",
+  "MouseEvent",
+  "Navigator",
+  "Node",
+  "PointerEvent",
+  "Request",
+  "RequestCredentials",
+  "RequestInit",
+  "Response",
+  "SubmitEvent",
+  "Touch",
+  "TouchEvent",
+  "TouchList",
+  "Url",
+  "UrlSearchParams",
+  "VisualViewport",
+  "Window",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

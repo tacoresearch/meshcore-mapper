@@ -12,8 +12,8 @@ set -euo pipefail
 
 DB="${MESHCORE_MAPPER_DB:-/var/lib/meshcore-mapper/mesh.db}"
 DIR="${BACKUP_DIR:-/var/lib/meshcore-mapper/backups}"
-APP="${MESHCORE_MAPPER_BIN:-/opt/meshcore-mapper/.venv/bin/meshcore-mapper}"
-SERVICES=(meshcore-mapper meshcore-mapper-web)
+APP="${MESHCORE_MAPPER_BIN:-/opt/meshcore-mapper/bin/meshcore-mapper}"
+SERVICES=(meshcore-mapper)
 
 FILE=""
 YES=no

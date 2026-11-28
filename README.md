@@ -25,6 +25,8 @@ Console, log in as `debian`, and do the next step.
 curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/main/install.sh | sudo bash
 ```
 
+The first install builds the program on your machine and downloads the map: about 10 minutes.
+
 ## 2. Pair your radio
 
 The installer asks **Bluetooth or USB**. For Bluetooth it scans, you pick your radio and type

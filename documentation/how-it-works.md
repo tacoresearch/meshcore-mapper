@@ -1,5 +1,19 @@
 # How meshcore-mapper works
 
+## The program
+
+Everything is Rust, in two crates:
+
+| Crate | What it is |
+|---|---|
+| `server/` | one binary, `meshcore-mapper`. `run` connects to the radio (USB serial or Bluetooth LE), logs everything to SQLite, and serves the web app, the JSON API and the map tiles on port 80. The other subcommands are the CLI (reports, backups, password reset). Module map and CLI: [server/README-dev.md](../server/README-dev.md); every endpoint: [server/API.md](../server/API.md). |
+| `webui/` | the browser app, written with Leptos and compiled to WebAssembly. `webui/build.sh` produces `webui/dist/`, which the server serves as static files. MapLibre GL and pmtiles stay JavaScript libraries (vendored in `webui/vendor/`), called from Rust. |
+
+Inside `run`, the logger and the web side share nothing but the database: the web side queues
+rows (`outbox`, `radio_jobs`, `telemetry_watch`) and the logger picks them up. The database
+format, API and behaviour are the same as the earlier Python version's, so a `mesh.db` or a
+backup from either works in the other.
+
 ## The radio
 
 A RAK4631 running MeshCore **Companion USB** firmware (tested: v1.18.0). Companion firmware
@@ -94,7 +108,7 @@ An older advert (lower timestamp) never overwrites a newer name or location.
 
 ## Telemetry
 
-Every 10 minutes (first one a minute after the listener starts) the logger asks the radio for
+Every 10 minutes (first one a minute after the logger starts) the logger asks the radio for
 its own sensors (0x27) and then for storage use (0x14). This goes over the existing link, so it
 uses no radio airtime and does not need the app's "Allow Telemetry Requests" setting, which only
 covers requests from other nodes. The answer is CayenneLPP (`[channel][type][value]...`, values
@@ -113,7 +127,7 @@ of a single lithium cell.
 
 From a node's card ("…", then Telemetry), a logged-in user can **Request telemetry**: a one-off
 question whose answer is shown on the card and **not stored**. **Log every hour** adds the node
-to `telemetry_watch`; from then on the listener asks it every hour and stores the answers, and
+to `telemetry_watch`; from then on the logger asks it every hour and stores the answers, and
 the node appears in the Telemetry tab's "Show" list (also reachable as `#telemetry/<prefix>`).
 Starting to log keeps the answer just shown if it is under an hour old. **Stop logging** stops
 the requests and keeps the history. An answer nobody asked for is ignored.
@@ -127,7 +141,8 @@ requests: one every 10 s, 30 per hour; the hourly logged requests are not counte
 
 ## Web map
 
-`meshcore-mapper web` serves a read-only JSON API:
+`meshcore-mapper run` (or `web` on its own) serves the JSON API under `/api/` (full list in
+[server/API.md](../server/API.md)):
 
 | Endpoint | Contents |
 |---|---|
@@ -155,15 +170,15 @@ Hop status in `/api/node`:
 | `ambiguous` | several repeaters share this ID; all their names are listed | black box |
 | `unknown` | no repeater with this ID has advertised yet (`#3f`) | black box |
 
-Black boxes get a stand-in position (`web/route-layout.js`): evenly spaced on the line between
+Black boxes get a stand-in position (route layout in `webui/`): evenly spaced on the line between
 the known stops around them, or, when the node itself has no location, continued outward
 from the first known repeater, away from home. These positions show order, not geography.
 
 Overview links (grey lines) count every hop-to-hop segment seen in any advert reception where
 both ends have a known location.
 
-The page (`web/`) is plain HTML and JavaScript modules, no build step. Map libraries are vendored
-in `web/vendor/` (see `VERSIONS.txt`). Everything shown from the mesh (names, messages) is
+The page is the WebAssembly app from `webui/` (built by `webui/build.sh`). Map libraries are
+vendored in `webui/vendor/` (see `VERSIONS.txt`). Everything shown from the mesh (names, messages) is
 HTML-escaped, because it comes from other people's radios.
 
 ## Contact list import
@@ -173,7 +188,7 @@ HTML-escaped, because it comes from other people's radios.
 [lastmod u32]`), then `0x04`. Verified on ZP69 (2026-11-27): 350 announced, 350 read; all 309
 locations inside the expected region.
 
-The web page queues a `radio_jobs` row; the listener runs it when the radio is free (same
+The web page queues a `radio_jobs` row; the logger runs it when the radio is free (same
 one-command-at-a-time queue as sending). Each contact becomes or updates a node with
 `from_contacts = 1`, its route in `contact_path`, and `contact_synced_at`:
 - new node: inserted (first/last heard = its advert time, or the import time if its clock is
@@ -189,13 +204,13 @@ radio's stored route when it has one. `out_path_len` 0xFF means no known route: 
 
 ## Sending
 
-Only the listener talks to the radio, so the web service never sends directly:
+Only the logger talks to the radio, so the web service never sends directly:
 
 ```
-page --POST /api/send--> web service --INSERT--> outbox (SQLite) <--polled every 1 s-- listener --> radio
+page --POST /api/send--> web service --INSERT--> outbox (SQLite) <--polled every 1 s-- logger --> radio
 ```
 
-The listener runs one radio command at a time, because several replies (OK, ERR) look the same
+The logger runs one radio command at a time, because several replies (OK, ERR) look the same
 whatever the command was. Order when idle: set clock, channel scan, download queued messages,
 then the next outbox message. A command with no reply in 15 s is given up on.
 

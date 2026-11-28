@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- resizes-content: when the phone keyboard opens, the page shrinks to the space above it,
+       so the message box and dialog buttons stay visible (Chrome on Android). -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>Mesh reach · meshcore-mapper</title>
+  <link rel="stylesheet" href="vendor/maplibre-gl.css">
+  <link rel="stylesheet" href="app.css">
+  <!-- Single-file builds that define the globals `pmtiles` and `basemaps`. -->
+  <script src="vendor/pmtiles.js"></script>
+  <script src="vendor/basemaps.js"></script>
+  <link rel="modulepreload" href="meshcore_webui.js">
+  <link rel="preload" href="meshcore_webui_bg.wasm" as="fetch" type="application/wasm" crossorigin>
+  <!-- The app is Rust compiled to WebAssembly (Leptos). This only starts it: wasm-bindgen's
+       generated loader fetches the .wasm and runs the app, which builds the whole page. -->
+  <script type="module">import init from './meshcore_webui.js'; init();</script>
+</head>
+<body></body>
+</html>

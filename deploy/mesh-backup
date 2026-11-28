@@ -12,7 +12,7 @@ set -euo pipefail
 DB="${MESHCORE_MAPPER_DB:-/var/lib/meshcore-mapper/mesh.db}"
 DIR="${BACKUP_DIR:-/var/lib/meshcore-mapper/backups}"
 KEEP="${BACKUP_KEEP:-14}"
-APP="${MESHCORE_MAPPER_BIN:-/opt/meshcore-mapper/.venv/bin/meshcore-mapper}"
+APP="${MESHCORE_MAPPER_BIN:-/opt/meshcore-mapper/bin/meshcore-mapper}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in

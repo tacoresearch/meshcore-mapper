@@ -41,7 +41,7 @@ radio ~BLE~ VM 101 (bridge program) --TCP, USB-style framing--> CT 100 (logger, 
 radios (USB and/or BLE) --> VM 101 (logger, web, map, Caddy, backups)
 ```
 
-- One machine. The logger talks to the Bluetooth radio directly (bleak) and, if wanted, to a USB
+- One machine. The logger talks to the Bluetooth radio directly (btleplug on BlueZ) and, if wanted, to a USB
   radio passed through to the same VM. No bridge program, no network hop.
 - Uses the existing tools to move: `deploy.sh` on the VM, `mesh-backup` on the container,
   `deploy.sh --restore` on the VM. The container is retired afterwards.
@@ -55,12 +55,13 @@ Decision (2026-11-27): **Option B**, chosen by the user for simplicity, after do
 - **VM 1500 `meshcore-mapper`**, cloned from the first test VM (101, then removed) so the kernel,
   firmware and pairing work carried over. Option **B1**: ZP69 over Bluetooth is the only radio;
   fresh database. CT 100 keeps running with ZingerC3 for testing.
-- The logger connects with `--port ble:<address>` (`protocol.BleLink`, bleak on a background
-  asyncio loop; same interface as the USB link, so the rest of the logger is unchanged). A lost
-  link raises an error and the listener reconnects after 5 s, as with an unplugged USB radio.
-- `deploy.sh` with a `ble:` port: installs `bluez` and `bleak`, adds the service user to the
+- The logger connects with `--port ble:<address>` (`server/src/ble.rs`, btleplug on BlueZ; the
+  Python version used bleak. Same interface as the USB link, so the rest of the logger is
+  unchanged). A lost link raises an error and the logger reconnects after 5 s, as with an
+  unplugged USB radio.
+- `deploy.sh` with a `ble:` port: installs `bluez`, adds the service user to the
   `bluetooth` group, orders the service after `bluetooth.service`, refuses to run in a
-  container, and checks "radio paired over Bluetooth" and "listener connected to radio".
+  container, and checks "radio paired over Bluetooth" and "logger connected to radio".
 
 ### Setting up a new Bluetooth VM from scratch
 
@@ -81,3 +82,10 @@ Decision (2026-11-27): **Option B**, chosen by the user for simplicity, after do
 - **B2: both radios.** More coverage when both hear different things, but the database, the
   Chat view and sending must learn which radio heard or sends what (channel slots and direct
   messages differ per radio). A larger change, best done after B1 works.
+
+## Pairing the easy way
+
+`install.sh` does the pairing: it scans for `MeshCore-*` radios, you pick one and type its PIN,
+and it pairs, trusts and disconnects it (a connected radio stops advertising), then installs
+with `--port ble:<address>`. If its automatic pairing fails it prints the manual
+`bluetoothctl` steps above.

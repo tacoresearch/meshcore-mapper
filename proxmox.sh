@@ -9,17 +9,24 @@
 set -euo pipefail
 
 IMG_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
-INSTALL="curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/main/install.sh | sudo bash"
+# MESHCORE_MAPPER_BRANCH=Dev bash -c "$(curl .../Dev/proxmox.sh)" prints the matching Dev install line.
+BRANCH="${MESHCORE_MAPPER_BRANCH:-main}"
+INSTALL="curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/$BRANCH/install.sh | sudo bash"
+[[ "$BRANCH" == main ]] || INSTALL="curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/$BRANCH/install.sh | sudo MESHCORE_MAPPER_BRANCH=$BRANCH bash"
 
 say() { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m!!\033[0m %s\n' "$*" >&2; exit 1; }
-ask() { local a; read -r -p "$1" a </dev/tty || a=""; printf '%s' "$a"; }
+ask() { local a; read -e -r -p "$1" a </dev/tty || a=""; printf '%s' "$a"; }
 
 [[ $EUID -eq 0 ]] || die "run as root on the Proxmox host"
 command -v qm >/dev/null || die "qm not found: run this on a Proxmox VE host"
 
 # ---------------------------------------------------------------- questions
-ID="$(pvesh get /cluster/nextid)"
+DEF_ID="$(pvesh get /cluster/nextid)"
+ID="$(ask "VM ID [$DEF_ID]: ")"; ID="${ID:-$DEF_ID}"
+[[ "$ID" =~ ^[0-9]+$ && $ID -ge 100 ]] || die "VM ID must be a number, 100 or more"
+qm status "$ID" &>/dev/null && die "VM ID $ID is already in use"
+pct status "$ID" &>/dev/null && die "ID $ID is already used by a container"
 STORAGES="$(pvesm status -content images | awk 'NR>1 && $3=="active" {print $1}')"
 [[ -n "$STORAGES" ]] || die "no active storage for VM disks"
 DEF_ST="$(head -1 <<<"$STORAGES")"
@@ -59,10 +66,10 @@ mkdir -p "$(dirname "$IMG")"
 curl -fsSL -o "$IMG.part" "$IMG_URL" && mv "$IMG.part" "$IMG"
 
 say "Creating VM $ID (meshcore-mapper)"
-qm create "$ID" --name meshcore-mapper --memory 1024 --cores 2 --cpu host --ostype l26 \
+qm create "$ID" --name meshcore-mapper --memory 2048 --cores 2 --cpu host --ostype l26 \
     --net0 "virtio,bridge=$BRIDGE" --scsihw virtio-scsi-pci --serial0 socket --vga serial0 --onboot 1
 qm set "$ID" --scsi0 "$STORAGE:0,import-from=$IMG,discard=on" >/dev/null
-qm resize "$ID" scsi0 16G >/dev/null
+qm resize "$ID" scsi0 24G >/dev/null
 qm set "$ID" --ide2 "$STORAGE:cloudinit" --boot order=scsi0 \
     --ciuser debian --cipassword "$PW" --ipconfig0 ip=dhcp >/dev/null
 [[ ${#USB_ARGS[@]} -gt 0 ]] && qm set "$ID" "${USB_ARGS[@]}" >/dev/null

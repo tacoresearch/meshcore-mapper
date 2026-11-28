@@ -1,5 +1,5 @@
 [Unit]
-Description=MeshCore mesh logger (meshcore-mapper)
+Description=meshcore-mapper (logger, web app and map tiles in one program)
 After=network.target dev-meshcore.device
 Wants=dev-meshcore.device
 
@@ -10,8 +10,14 @@ Group=dialout
 WorkingDirectory=/var/lib/meshcore-mapper
 Environment=MESHCORE_MAPPER_DB=/var/lib/meshcore-mapper/mesh.db
 Environment=MESHCORE_MAPPER_PORT=/dev/meshcore
-Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/meshcore-mapper/.venv/bin/meshcore-mapper listen
+Environment=MESHCORE_MAPPER_LISTEN=0.0.0.0:80
+Environment=MESHCORE_MAPPER_WEB_DIR=/opt/meshcore-mapper/web
+Environment=MESHCORE_MAPPER_TILES_DIR=/var/lib/meshcore-mapper/tiles
+ExecStart=/opt/meshcore-mapper/bin/meshcore-mapper run
+# Port 80 without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
 Restart=always
 RestartSec=10
 

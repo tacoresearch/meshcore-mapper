@@ -119,4 +119,4 @@ echo "  Basemap:  $OUT/basemap.pmtiles  (build $BUILD_DATE, zoom 0-$MAXZOOM)"
 echo "  Fonts:    $OUT/fonts/"
 echo "  Sprites:  $OUT/sprites/"
 echo
-echo "  Served by Caddy at /tiles/ (see deploy/Caddyfile)."
+echo "  Served by meshcore-mapper at /tiles/ (MESHCORE_MAPPER_TILES_DIR)."
