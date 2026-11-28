@@ -1,10 +1,10 @@
 #!/bin/bash
 # `meshcore-mapper run` configured only by environment (as the systemd unit does).
 set -u
-BIN=${BIN:-$(dirname "$0")/../target/release/meshcore-mapper}
+BIN=${BIN:-$(dirname "$0")/target/release/meshcore-mapper}
 D=$(mktemp -d)
 mkdir -p $D/web $D/tiles
-python3 -c "print('<!doctype html><title>map</title>' * 50)" > $D/web/index.html
+for _ in $(seq 50); do printf '<!doctype html><title>map</title>'; done > $D/web/index.html
 head -c 4096 /dev/urandom > $D/tiles/basemap.pmtiles
 for PORT in /dev/ttyNOPE ble:AA:BB:CC:DD:EE:FF; do
   echo "== port $PORT"

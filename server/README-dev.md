@@ -77,10 +77,11 @@ scrypt hash verification, Python float/json formatting, the static/tiles site, a
 listener's reconnect loop with a mock link (`tests/test_listener_run.rs`), and `demo-db` contents and `capture` (mock link) then `replay` (`tests/test_tools.rs`). The BLE tests use a
 fake backend, like the Python tests used a fake bleak.
 
-## Parity checks with the Python reference (`parity/`)
+## Parity with the Python version (done, 2026-11-28)
 
-`parity/run_parity.sh` (needs `sqlite3`, `python3`, the Python checkout in `$REF`, a venv in
-`$VENV`, and a release build) does, against the Python code:
+The Python version now lives in its own repository. The scripts that compared the two
+(`server/parity/run_parity.sh` and three Python helpers) were removed from main after the switch;
+they are in the git history of the Dev branch. They did, against the Python code:
 
 1. Fresh database from each: `.schema` identical.
 2. A capture generated from `tools/demo_db.py` (plus self-info, v1 messages, signed DM,
@@ -103,7 +104,9 @@ Password hashes: a Rust-made hash verifies in Python and a Python-made one logs 
 Result on 2026-11-28: all of the above identical. `reach` output can differ only when the two
 runs straddle a rounding boundary of "N m ago" (it is relative to the current time).
 
-`parity/smoke_run.sh` starts `run` configured only through the environment (as systemd does)
+## Smoke test
+
+`smoke_run.sh` (after `cargo build --release`) starts `run` configured only through the environment (as systemd does)
 and checks the API, zstd/gzip on the page, Range and caching on tiles, 404s for missing
 folders, reconnect logging, SIGTERM exit 0, and the error when port 80 is not allowed.
 
