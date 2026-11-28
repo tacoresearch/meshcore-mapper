@@ -9,11 +9,14 @@
 set -euo pipefail
 
 IMG_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
-INSTALL="curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/main/install.sh | sudo bash"
+# MESHCORE_MAPPER_BRANCH=Dev bash -c "$(curl .../Dev/proxmox.sh)" prints the matching Dev install line.
+BRANCH="${MESHCORE_MAPPER_BRANCH:-main}"
+INSTALL="curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/$BRANCH/install.sh | sudo bash"
+[[ "$BRANCH" == main ]] || INSTALL="curl -fsSL https://raw.githubusercontent.com/tacoresearch/meshcore-mapper/$BRANCH/install.sh | sudo MESHCORE_MAPPER_BRANCH=$BRANCH bash"
 
 say() { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m!!\033[0m %s\n' "$*" >&2; exit 1; }
-ask() { local a; read -r -p "$1" a </dev/tty || a=""; printf '%s' "$a"; }
+ask() { local a; read -e -r -p "$1" a </dev/tty || a=""; printf '%s' "$a"; }
 
 [[ $EUID -eq 0 ]] || die "run as root on the Proxmox host"
 command -v qm >/dev/null || die "qm not found: run this on a Proxmox VE host"
